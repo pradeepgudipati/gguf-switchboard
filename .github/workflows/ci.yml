@@ -36,13 +36,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      # Pinned to match the rust:1.88-bookworm image used by the release
-      # pipeline (.forgejo/workflows/release.yml). A floating `stable` here previously let
-      # Cargo.lock silently drift to transitive dependency versions that only
-      # build with a newer rustc than the actual release/deploy images pin —
-      # CI stayed green while the Docker/Forgejo release build failed. Bump all
-      # three together when raising this.
-      - uses: dtolnay/rust-toolchain@1.88.0
+      # Pinned to the minimum rustc the lockfile needs (uuid's MSRV is 1.89).
+      # The Forgejo release legs and deploy.sh both install via rustup
+      # (floating stable), so a pin older than the lockfile's MSRV breaks
+      # every PR's CI while local builds on newer toolchains stay green.
+      # When raising this, bump both toolchain pins in this file together.
+      - uses: dtolnay/rust-toolchain@1.89.0
         with:
           components: clippy, rustfmt
 
@@ -89,7 +88,7 @@ jobs:
             exit 1
           }
 
-      - uses: dtolnay/rust-toolchain@1.88.0
+      - uses: dtolnay/rust-toolchain@1.89.0
         with:
           targets: ${{ matrix.target }}
 
