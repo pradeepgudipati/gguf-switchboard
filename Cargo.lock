@@ -650,7 +650,7 @@ dependencies = [
 
 [[package]]
 name = "gguf-switchboard"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "axum 0.8.9",

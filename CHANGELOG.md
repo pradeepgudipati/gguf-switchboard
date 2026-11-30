@@ -4,6 +4,13 @@ Release notes for each version live in [`releases/`](releases/) and on [GitHub R
 
 ## Unreleased
 
+## [v0.2.1](https://github.com/pradeepgudipati/gguf-switchboard/releases/tag/v0.2.1) — 2026-11-30
+
+- **`ggs models check-updates` / `ggs models update`** — check installed models against Hugging Face (renamed upstream files resolved) and refresh stale ones in place.
+- **`ggs models register-all`** — register everything unregistered on disk (GGUF + safetensors); `pull` defaults to the deployed install from any cwd.
+- **Discovery and registry** — org-scoped search with deployed-first pull dir, distinct vLLM-only entries kept through load-time dedupe, single shared kind classifier (coder/vision never clubbed into chat), `ggs add hf_token` for Hub auth.
+- **SystemOne** — new `decision` model kind plus `POST /v1/systemone` proxy.
+- **Deploy and performance** — skip no-op rebuilds (freshness by source commit), `ccache` support, version-guarded no-op skip, llama.cpp without embedded web UI by default.
 - **Embedding batch floor** — embedding and reranker models are always served with `-b`/`-ub` ≥ 2048. The VRAM planner used to shrink them to as little as 512/256, which made llama-server reject any input longer than `-ub` ("input is too large to process"). Tight VRAM now sheds context / KV quant / `-ngl` instead. The profile cache epoch moved to `v2` so old small-batch profiles are ignored. `batch_size` and `ubatch_size` now work independently, and `/v1/embeddings` returns `400` (naming the input index) for inputs over the live `-ub` instead of forwarding them.
 - **GGUF integrity preflight** — before any switch begins, the scheduler reads the GGUF header and tensor table and refuses a truncated/damaged file with a clear error, leaving the resident model untouched. Previously a broken file cost an unload → failed start → reload of a healthy model on every request. New `ggs check-models [dir]` lists damaged files.
 - **`priority_autoload` (default `false`)** — the idle-timeout auto-load of the `priority = true` model is now opt-in. The loaded model stays resident until a request names another model.
