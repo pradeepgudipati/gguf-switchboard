@@ -4,9 +4,10 @@ version = "0.1.0"
 # Capped below 3.13: torch/vLLM wheels lag new CPython releases (a 3.14
 # interpreter was observed resolving untested transitive pins such as
 # tokenspeed-triton post-releases), and 3.12 is the best-supported floor.
-requires-python = ">=3.10,<3.13"
+# Floor is 3.11: vLLM >= 0.32 needs Python >= 3.11.
+requires-python = ">=3.11,<3.13"
 dependencies = [
-  "vllm>=0.29.0,<0.30",
+  "vllm>=0.34,<0.35",
 ]
 
 [tool.uv]
