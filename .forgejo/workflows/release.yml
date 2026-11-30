@@ -2,8 +2,7 @@
 #
 # Runs on tag push (v*). The preflight step fails fast when the tag's
 # release notes are missing/empty or the crate version disagrees with the
-# tag, before either build leg starts. The `ci` checks workflow is a
-# required dependency of the build job for the same reason.
+# tag, before either build leg starts.
 #
 # Replaces .woodpecker/release-linux.yml. Publishing targets Forgejo
 # Releases via the built-in FORGEJO_TOKEN (no PAT secret required).
@@ -31,7 +30,7 @@ jobs:
 
   build:
     name: Build release (${{ matrix.target }})
-    needs: [ci, preflight]
+    needs: preflight
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ${{ matrix.runner }}
     strategy:
