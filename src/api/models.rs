@@ -13,11 +13,32 @@ use crate::errors::RuntimeError;
 use crate::state::AppState;
 use crate::types::{ListModelsResponse, ModelInfo, RuntimeProfileInfo};
 
+#[derive(Debug, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct ListModelsQuery {
+    /// Filter by model kind (case-insensitive). Repeatable or comma-separated,
+    /// e.g. `?kind=chat` or `?kind=chat,embedding`. Known kinds: `chat`,
+    /// `coder`, `vision`, `decision`, `embedding`, `reranker`.
+    #[param(example = "chat")]
+    pub kind: Option<Vec<String>>,
+}
+
+/// Split repeatable / comma-separated `kind` values into normalized tokens.
+fn normalize_kinds(raw: Option<Vec<String>>) -> Vec<String> {
+    raw.unwrap_or_default()
+        .iter()
+        .flat_map(|v| v.split(','))
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
 /// List all configured models.
 #[utoipa::path(
     get,
     path = "/v1/models",
     tag = "models",
+    params(ListModelsQuery),
     responses(
         (status = 200, description = "List of available models", body = ListModelsResponse),
         (status = 500, description = "Internal server error")
@@ -25,13 +46,18 @@ use crate::types::{ListModelsResponse, ModelInfo, RuntimeProfileInfo};
 )]
 pub async fn list_models(
     State(state): State<Arc<AppState>>,
+    Query(query): Query<ListModelsQuery>,
 ) -> Result<Json<ListModelsResponse>, RuntimeError> {
+    let kinds = normalize_kinds(query.kind);
     let throughput = state.token_db.throughput_by_model().unwrap_or_default();
     let mut models = Vec::new();
     for id in state.scheduler.model_ids() {
         let Some(cfg) = state.scheduler.model_config(&id) else {
             continue;
         };
+        if !kinds.is_empty() && !kinds.iter().any(|k| k == &cfg.kind.to_lowercase()) {
+            continue;
+        }
         let mut info = ModelInfo::from_config(id.clone(), &cfg);
         info.tools_verified = tools_verified_bool(state.scheduler.tool_capability(&id).await);
         info.tokens_per_sec = throughput.get(&id).map(|s| round1(s.tokens_per_sec));
@@ -247,4 +273,32 @@ pub async fn refresh_models(
             models_dir: result.models_dir,
         }),
     ))
+}
+
+#[cfg(test)]
+mod list_models_query_tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_missing_to_empty() {
+        assert!(normalize_kinds(None).is_empty());
+    }
+
+    #[test]
+    fn normalizes_single_value_case_insensitive() {
+        assert_eq!(normalize_kinds(Some(vec!["Chat".into()])), vec!["chat"]);
+    }
+
+    #[test]
+    fn normalizes_comma_separated_and_repeated() {
+        assert_eq!(
+            normalize_kinds(Some(vec!["chat, embedding".into(), "RERANKER".into()])),
+            vec!["chat", "embedding", "reranker"]
+        );
+    }
+
+    #[test]
+    fn normalizes_blank_to_empty() {
+        assert!(normalize_kinds(Some(vec![" , ".into()])).is_empty());
+    }
 }
