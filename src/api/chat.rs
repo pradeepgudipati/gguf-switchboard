@@ -130,6 +130,12 @@ pub async fn chat_completions(
                 Ok::<_, std::convert::Infallible>(format!("data: {json}\n\n"))
             }
             Err(e) => {
+                tracing::error!(
+                    model = %model_for_stream,
+                    endpoint = "/v1/chat/completions",
+                    error = %e,
+                    "stream chunk failed"
+                );
                 let err_json = serde_json::json!({"error": {"message": e.to_string(), "type": "server_error"}});
                 Ok::<_, std::convert::Infallible>(format!("data: {err_json}\n\n"))
             }

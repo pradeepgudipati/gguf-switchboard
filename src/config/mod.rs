@@ -97,6 +97,30 @@ pub struct Config {
     /// Only useful when system RAM comfortably exceeds the combined GGUF sizes.
     #[serde(default)]
     pub prewarm_recent_models: usize,
+    /// File logging configuration (daily-rotated JSON logs).
+    #[serde(default)]
+    pub logging: LoggingConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct LoggingConfig {
+    /// Directory for daily-rotated log files (`gguf-switchboard.log.YYYY-MM-DD`).
+    /// Overridable with `LOG_DIR`. Defaults to `logs`.
+    #[serde(default = "default_log_dir")]
+    pub log_dir: String,
+    /// How many days of rotated log files to keep. Older files are deleted on startup.
+    /// Overridable with `LOG_RETENTION_DAYS`. Defaults to 14.
+    #[serde(default = "default_log_retention_days")]
+    pub retention_days: u64,
+}
+
+impl Default for LoggingConfig {
+    fn default() -> Self {
+        Self {
+            log_dir: default_log_dir(),
+            retention_days: default_log_retention_days(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -270,6 +294,14 @@ fn default_priority_load_cooldown_secs() -> u64 {
 
 fn default_models_rescan_interval_secs() -> u64 {
     86400
+}
+
+fn default_log_dir() -> String {
+    "logs".to_string()
+}
+
+fn default_log_retention_days() -> u64 {
+    14
 }
 
 fn default_true() -> bool {

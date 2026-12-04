@@ -22,7 +22,6 @@ use axum::middleware::{self, Next};
 use axum::response::Response;
 use serde_json::Value;
 use tower_http::cors::CorsLayer;
-use tower_http::trace::TraceLayer;
 use utoipa::OpenApi;
 use utoipa_swagger_ui::{Config, SwaggerUi};
 
@@ -201,20 +200,6 @@ async fn no_cache_swagger_assets(req: Request, next: Next) -> Response {
 pub fn create_router(state: Arc<AppState>) -> Router {
     let cors = CorsLayer::permissive();
 
-    let trace = TraceLayer::new_for_http().make_span_with(|req: &axum::http::Request<_>| {
-        let request_id = req
-            .headers()
-            .get("x-request-id")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("unknown");
-        tracing::info_span!(
-            "request",
-            method = %req.method(),
-            uri = %req.uri(),
-            request_id = %request_id,
-        )
-    });
-
     let swagger_config = Config::new(["/api-docs/openapi.json"])
         .try_it_out_enabled(true)
         .show_mutated_request(true)
@@ -301,6 +286,6 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/metrics", axum::routing::get(metrics::metrics))
         .layer(middleware::from_fn(no_cache_swagger_assets))
         .layer(cors)
-        .layer(trace)
+        .layer(middleware::from_fn(crate::logging::request_logger))
         .with_state(state)
 }

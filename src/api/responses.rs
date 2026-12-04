@@ -608,6 +608,7 @@ pub async fn responses(
         );
         let (sender, receiver) =
             tokio::sync::mpsc::channel::<Result<String, std::convert::Infallible>>(32);
+        let stream_model = model_id.clone();
         tokio::spawn(async move {
             for event in response_state.start_events() {
                 if sender.send(Ok(event.to_sse())).await.is_err() {
@@ -624,6 +625,12 @@ pub async fn responses(
                         response_state.apply_chunk(chunk)
                     }
                     Err(error) => {
+                        tracing::error!(
+                            model = %stream_model,
+                            endpoint = "/v1/responses",
+                            error = %error,
+                            "stream chunk failed"
+                        );
                         let body = serde_json::json!({
                             "type": "error",
                             "code": "server_error",
@@ -645,6 +652,12 @@ pub async fn responses(
                         }
                     }
                     Err(error) => {
+                        tracing::error!(
+                            model = %stream_model,
+                            endpoint = "/v1/responses",
+                            error = %error,
+                            "stream event failed"
+                        );
                         let body = serde_json::json!({
                             "type": "error",
                             "code": "server_error",
@@ -668,6 +681,12 @@ pub async fn responses(
                     }
                 }
                 Err(error) => {
+                    tracing::error!(
+                        model = %stream_model,
+                        endpoint = "/v1/responses",
+                        error = %error,
+                        "stream finish failed"
+                    );
                     let body = serde_json::json!({
                         "type": "error",
                         "code": "server_error",

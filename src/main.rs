@@ -106,19 +106,26 @@ impl std::error::Error for CliUsageError {}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .with_target(true)
-        .with_thread_ids(true)
-        .with_file(true)
-        .with_line_number(true)
-        .json()
-        .init();
-
     let args: Vec<String> = std::env::args().collect();
+
+    // Initialise logging before anything else so every API request gets a
+    // request_id, latency, client IP and failure line in both stdout and the
+    // daily-rotated file. Server runs peek `[logging]` from the config file;
+    // CLI runs fall back to LOG_DIR / `logs`.
+    let candidate_config: Option<String> = if args.len() >= 2 && looks_like_config_path(&args[1]) {
+        Some(args[1].clone())
+    } else if args.len() < 2 {
+        Some("config.toml".to_string())
+    } else {
+        None
+    };
+    let (peek_dir, peek_retention) = candidate_config
+        .as_deref()
+        .map(gguf_switchboard::logging::peek_log_config)
+        .unwrap_or((None, None));
+    let (log_dir, log_retention) =
+        gguf_switchboard::logging::resolve_log_config(peek_dir.as_deref(), peek_retention);
+    let _log_guards = gguf_switchboard::logging::init_logging(&log_dir, log_retention);
 
     if args
         .get(1)
@@ -235,6 +242,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!(
         bind = %config.bind,
         backend = %config.default_backend,
+        log_dir = %log_dir,
+        log_retention_days = log_retention,
+        configured_log_dir = %config.logging.log_dir,
         "Starting GGUF Switchboard"
     );
 

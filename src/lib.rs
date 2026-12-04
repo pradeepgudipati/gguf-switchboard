@@ -13,6 +13,7 @@ pub mod gguf_integrity;
 pub mod gpu;
 pub mod kind_guard;
 pub mod load_failure;
+pub mod logging;
 pub mod memory;
 pub mod metrics;
 pub mod ngl;

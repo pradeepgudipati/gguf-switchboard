@@ -49,6 +49,26 @@ If `models_file` is omitted but a sibling `models.toml` exists next to your conf
 See [Context size (`-c`)](#context-size-c) for how `vram_gb` affects per-model `-c` values.
 See [Auto GPU layers (`auto_ngl`)](#auto-gpu-layers-auto_ngl) for load-time `-ngl` heuristics.
 
+### Logging (`[logging]`)
+
+```toml
+[logging]
+log_dir = "/var/lib/gguf-switchboard/logs"
+retention_days = 14
+```
+
+JSON logs go to stdout **and** daily-rotated files
+(`<log_dir>/gguf-switchboard.log.YYYY-MM-DD`). Level via `RUST_LOG`
+(default `info`). Every request logs one access line with `request_id`
+(`x-request-id`, generated when missing and echoed on the response), method,
+path, status, total `latency_ms`, client IP (`x-forwarded-for` →
+`x-real-ip`), user agent and byte counts; `2xx/3xx` log `info`, `4xx` log
+`warn`, `5xx` log `error`. Handler failures log in the same line's span with
+model/endpoint/error, and SSE stream chunk failures log `error` with the model
+before the error is forwarded as an SSE `data: {error}` payload. Request bodies
+are never logged. Files older than `retention_days` are deleted on startup
+(`LOG_DIR` / `LOG_RETENTION_DAYS` env vars override).
+
 ### Model configuration (`models.toml`)
 
 ```toml

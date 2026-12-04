@@ -83,3 +83,16 @@ profile = "balanced"
 vram_reserve_percent = 15
 vram_reserve_min_mb = 1536
 queue_timeout_secs = 30
+
+# ─── Logging ─────────────────────────────────────────────────────────────────
+# JSON logs go to stdout AND daily-rotated files:
+#   <log_dir>/gguf-switchboard.log.YYYY-MM-DD
+# Level via RUST_LOG (default "info"). Each request logs one access line with
+# request_id, method, path, status, latency_ms, client IP and user agent;
+# 4xx logs warn, 5xx logs error, stream chunk failures log error with model.
+# Local dev can use log_dir = "logs".
+[logging]
+log_dir = "/var/lib/gguf-switchboard/logs"
+# Rotated files older than this are deleted on startup. Overridable with
+# LOG_RETENTION_DAYS.
+retention_days = 14

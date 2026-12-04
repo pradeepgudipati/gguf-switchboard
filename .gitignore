@@ -23,6 +23,9 @@ target
 /config.toml
 /models.toml
 /models.json
+# Daily-rotated JSON request logs (see [logging] in config.toml)
+logs/
+*.log
 # vLLM venv: `uv sync --project` recreates it; never stash or commit it
 /vllm-runtime/.venv/
 # Obsolete deploy mirrors — keep ignored so leftovers are never committed

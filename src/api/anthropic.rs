@@ -115,6 +115,12 @@ pub async fn messages(
                     Ok::<_, std::convert::Infallible>(sse_output)
                 }
                 Err(e) => {
+                    tracing::error!(
+                        model = %model_for_stream,
+                        endpoint = "/v1/messages",
+                        error = %e,
+                        "stream chunk failed"
+                    );
                     let err_json = serde_json::json!({"type": "error", "error": {"type": "api_error", "message": e.to_string()}});
                     Ok::<_, std::convert::Infallible>(format!("event: error\ndata: {err_json}\n\n"))
                 }

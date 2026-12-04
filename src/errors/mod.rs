@@ -142,9 +142,31 @@ impl IntoResponse for RuntimeError {
             ),
         };
 
+        let message = self.to_string();
+        // Failure log: runs inside the handler's `#[instrument]` span, so the
+        // model/stream fields are attached automatically. The access-log line
+        // in `logging::request_logger` carries the request_id + latency.
+        if status.is_server_error() {
+            tracing::error!(
+                status = status.as_u16(),
+                error_type = error_type,
+                code = code,
+                error = %message,
+                "api request failed"
+            );
+        } else if status.is_client_error() {
+            tracing::warn!(
+                status = status.as_u16(),
+                error_type = error_type,
+                code = code,
+                error = %message,
+                "api request rejected"
+            );
+        }
+
         let body = OpenAIErrorResponse {
             error: OpenAIError {
-                message: self.to_string(),
+                message,
                 error_type: error_type.to_string(),
                 param: None,
                 code: Some(code.to_string()),
