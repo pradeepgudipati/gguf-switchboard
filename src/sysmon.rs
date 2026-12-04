@@ -22,18 +22,26 @@ pub struct HostStats {
     pub mem_used_pct: u32,
 }
 
-fn system() -> &'static Mutex<System> {
-    static SYS: OnceLock<Mutex<System>> = OnceLock::new();
-    SYS.get_or_init(|| {
-        let mut sys = System::new_with_specifics(
-            RefreshKind::nothing()
-                .with_cpu(sysinfo::CpuRefreshKind::nothing().with_cpu_usage())
-                .with_memory(MemoryRefreshKind::nothing().with_ram()),
-        );
-        // Prime CPU usage so the first real sample has a baseline to diff against.
-        sys.refresh_cpu_usage();
-        Mutex::new(sys)
-    })
+/// Build a system handle primed for CPU-usage deltas.
+///
+/// `new_with_specifics` only fails when the platform backend cannot be
+/// initialised, so surface that as `None` instead of panicking and let
+/// `/status` answer with zeroed stats.
+fn init_system() -> Option<System> {
+    let mut sys = System::new_with_specifics(
+        RefreshKind::nothing()
+            .with_cpu(sysinfo::CpuRefreshKind::nothing().with_usage())
+            .with_memory(MemoryRefreshKind::nothing().with_ram()),
+    )
+    .ok()?;
+    // Prime CPU usage so the first real sample has a baseline to diff against.
+    sys.refresh_cpu_usage();
+    Some(sys)
+}
+
+fn system() -> &'static Mutex<Option<System>> {
+    static SYS: OnceLock<Mutex<Option<System>>> = OnceLock::new();
+    SYS.get_or_init(|| Mutex::new(init_system()))
 }
 
 /// Sample host CPU / RAM, memoised for `ttl`.
@@ -56,7 +64,14 @@ pub fn host_stats_cached(ttl: Duration) -> HostStats {
 }
 
 fn sample() -> HostStats {
-    let Ok(mut sys) = system().lock() else {
+    let Ok(mut guard) = system().lock() else {
+        return HostStats::default();
+    };
+    // Retry after a transient platform init failure instead of caching it.
+    if guard.is_none() {
+        *guard = init_system();
+    }
+    let Some(sys) = guard.as_mut() else {
         return HostStats::default();
     };
     sys.refresh_cpu_usage();

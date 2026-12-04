@@ -1431,7 +1431,7 @@ maybe_migrate_legacy_etc_config
 maybe_migrate_legacy_models "$MIGRATE_MODELS"
 
 if command -v apt-get >/dev/null 2>&1; then
-    APT_PKGS=(libssl-dev pkg-config build-essential cmake curl git jq aria2 patchelf ccache)
+    APT_PKGS=(ca-certificates libssl-dev pkg-config build-essential cmake curl git jq aria2 patchelf ccache)
     NEED_APT=false
     for pkg in "${APT_PKGS[@]}"; do
         if ! dpkg -s "$pkg" >/dev/null 2>&1; then
