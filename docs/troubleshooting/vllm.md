@@ -61,12 +61,25 @@ name `uv` that model discovery writes. The service unit starts without a login
 shell and the access check uses `test -x` (no PATH lookup), so a bare name is
 fragile even when it resolves in your interactive shell.
 
+**Related:** `ERROR: vLLM runtime check failed as ggs` right after the repair
+lines, while the deploy user's own probe passed. The venv interpreter was a
+uv-managed CPython under `/home/<deployer>/.local/share/uv/python`, and Ubuntu
+homes are `0750`, so `ggs` dies with `failed to canonicalize path
+.../.venv/bin/python3: Permission denied` even though the project itself is
+group-readable. Diagnose with `namei -l "$(readlink -f
+/opt/vllm/.venv/bin/python)"` — any `drwx------`/`drwxr-x---` above the
+interpreter owned by someone else is the blocker.
+
 **Solutions:**
 
 1. Re-run `./deploy.sh`. A bare `vllm_command` is pinned to the absolute uv
    path deploy manages, a registered project that fails its import probe is
    repointed at `/opt/vllm` automatically, and the superseded in-tree venv is
-   deleted once the new runtime verifies. Working custom paths are preserved.
+   deleted once the new runtime verifies. If the venv interpreter lives under
+   a deployer's home, deploy rebuilds it once with managed CPython under
+   `/opt/vllm/.python` so the service user can execute it. The access check
+   runs with the unit's `HOME` and prints uv's error instead of swallowing it.
+   Working custom paths are preserved.
 2. Inspect the exact values deploy used — the failure message prints
    `vllm_command`, `vllm_project`, and which half failed.
 3. Pin a different location deliberately with `vllm_project = "/path/to/project"`

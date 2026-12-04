@@ -320,6 +320,22 @@ ensure_vllm_project_dir() {
     fi
 }
 
+# The service runs uv and the venv interpreter as $SERVICE_USER, but uv
+# downloads managed CPython into the deploy user's home by default
+# (~/.local/share/uv/python). Such a venv is healthy for the deployer and
+# unusable for ggs. Rebuild it once with the interpreter under the project.
+ensure_vllm_service_readable() {
+    local project="$1" python_bin
+    [[ -f "$project/.venv/pyvenv.cfg" ]] || return 0
+    python_bin="$(readlink -f "$project/.venv/bin/python" 2>/dev/null)"
+    [[ -n "$python_bin" ]] || return 0
+    sudo -u "$SERVICE_USER" test -x "$python_bin" 2>/dev/null && return 0
+
+    echo "==> vLLM interpreter is not executable by $SERVICE_USER ($python_bin); rebuilding the environment..."
+    rm -rf "$project/.venv" 2>/dev/null || sudo rm -rf "$project/.venv"
+    setup_vllm "$project"
+}
+
 # Same contract as the llama.cpp tree: superseded copies are deleted only after
 # the replacement is proven usable, so a failed migration always leaves a
 # working install behind. The in-tree venv is deploy-owned (--reinstall-vllm
@@ -478,8 +494,16 @@ repair_runtime_ownership() {
         sudo find "$VLLM_PROJECT_DIR" \
             \( ! -user "$DEPLOY_OWNER" -o ! -group "$SERVICE_GROUP" \) \
             -exec chown "${DEPLOY_OWNER}:${SERVICE_GROUP}" {} + 2>/dev/null || true
+        # The service executes uv and the venv interpreter as ggs, so the tree
+        # must be traversable (dirs) and the interpreter runnable (files) by
+        # group — `g+r` alone leaves a 0700 venv or a downloaded CPython
+        # unusable even though the deploy user's own probe succeeds.
+        sudo find "$VLLM_PROJECT_DIR" -type d ! -perm -g+rx \
+            -exec chmod g+rx {} + 2>/dev/null || true
         sudo find "$VLLM_PROJECT_DIR" -type f ! -perm -g+r \
             -exec chmod g+r {} + 2>/dev/null || true
+        sudo find "$VLLM_PROJECT_DIR" -type f -perm -u+x ! -perm -g+x \
+            -exec chmod g+x {} + 2>/dev/null || true
     fi
 }
 
@@ -1143,6 +1167,7 @@ Group=${SERVICE_GROUP}
 WorkingDirectory=${INSTALL_DIR}
 Environment=RUST_LOG=info
 Environment=MODELS_DIR=${MODELS_DIR}
+Environment=HOME=${STATE_DIR}
 ExecStart=${BIN} ${CONFIG_FILE}
 Restart=on-failure
 RestartSec=5
@@ -1168,7 +1193,7 @@ deploy_user_can_write() {
 
 validate_runtime_access() {
     echo "==> Validating runtime access as $SERVICE_USER..."
-    local failed=0 effective_vllm_command effective_vllm_project configured_log_dir sudo_members sudo_user resolved_vllm_command
+    local failed=0 effective_vllm_command effective_vllm_project configured_log_dir sudo_members sudo_user resolved_vllm_command vllm_probe_output
     sudo -u "$SERVICE_USER" test -r "$CONFIG_FILE" || {
         echo "ERROR: $SERVICE_USER cannot read $CONFIG_FILE" >&2
         failed=1
@@ -1204,11 +1229,19 @@ validate_runtime_access() {
             echo "ERROR: $SERVICE_USER cannot read $effective_vllm_project/pyproject.toml" >&2
             failed=1
         }
-        sudo -u "$SERVICE_USER" "$effective_vllm_command" run --no-sync --project "$effective_vllm_project" \
-            python -c "import importlib.metadata; print(importlib.metadata.version('vllm'))" >/dev/null 2>&1 || {
+        # Reproduce the unit's environment: systemd sets HOME from the passwd
+        # entry, while `sudo -u` may keep the caller's. uv initialises a cache
+        # under HOME even for `run --no-sync`, so a root/deployer HOME turns a
+        # healthy runtime into a permission-denied probe. Print what uv said
+        # instead of swallowing it — the cause is otherwise invisible.
+        if ! vllm_probe_output="$(sudo -u "$SERVICE_USER" env -u VIRTUAL_ENV HOME="$STATE_DIR" \
+            "$effective_vllm_command" run --no-sync --project "$effective_vllm_project" \
+            python -c "import importlib.metadata; print(importlib.metadata.version('vllm'))" 2>&1)"; then
             echo "ERROR: vLLM runtime check failed as $SERVICE_USER" >&2
+            [[ -n "$vllm_probe_output" ]] \
+                && printf '%s\n' "$vllm_probe_output" | tail -n 15 | sed 's/^/       /' >&2
             failed=1
-        }
+        fi
         warn_if_no_gpu
     fi
     sudo -u "$SERVICE_USER" test -r "$MODELS_DIR" || {
@@ -1817,6 +1850,7 @@ if [[ "$SKIP_VLLM" != "true" ]]; then
         VLLM_DEPLOY_STATUS="installed; $VLLM_RELEASE_CHANNEL"
     fi
     rm -f "$VLLM_DEPLOY_LOG"
+    ensure_vllm_service_readable "$VLLM_PROJECT_DIR"
     # Retire the old in-tree venv before the registry is repaired: a stale
     # vllm_project must look stale by the time configure_vllm_defaults probes
     # it, otherwise it is still "usable" and deploy then deletes its venv out

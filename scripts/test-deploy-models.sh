@@ -107,6 +107,10 @@ grep -q "requires-python = \">=3.11,<3.13\"" vllm-runtime/pyproject.toml
 test -f vllm-runtime/uv.lock
 
 GGUF_SWITCHBOARD_VLLM_LIB=1 source ./scripts/setup-vllm.sh
+# Managed CPython lives beside the runtime, not under the deployer's home:
+# the service user cannot traverse /home/<deployer> on a 0750 home.
+grep -q 'UV_PYTHON_INSTALL_DIR' scripts/setup-vllm.sh
+test "$UV_PYTHON_INSTALL_DIR" = "/opt/vllm/.python"
 fake_uv="$TMP/uv"
 uv_log="$TMP/uv.log"
 cat >"$fake_uv" <<'EOF'
@@ -162,6 +166,8 @@ grep -q 'models_dir = "/var/lib/gguf-switchboard/models"' models.example.toml
 grep -q 'vllm_command = "/usr/local/bin/uv"' models.example.toml
 grep -q 'vllm_project = "/opt/vllm"' models.example.toml
 grep -q 'User=ggs' gguf-switchboard.service
+grep -q 'Environment=HOME=/var/lib/gguf-switchboard' gguf-switchboard.service
+grep -q 'Environment=HOME=${STATE_DIR}' deploy.sh
 grep -q 'WorkingDirectory=/opt/gguf-switchboard' gguf-switchboard.service
 grep -q 'MODELS_DIR=/var/lib/gguf-switchboard/models' gguf-switchboard.service
 grep -q 'Description=GGUF Switchboard - local llama.cpp and vLLM model router' gguf-switchboard.service
@@ -170,6 +176,15 @@ grep -q -- '--reinstall-llama-cpp' deploy.sh
 grep -q -- '--reinstall-vllm' deploy.sh
 
 GGUF_SWITCHBOARD_DEPLOY_LIB=1 source ./deploy.sh
+
+# The pavan failure: the venv interpreter lived under /home/<deployer>
+# (0700-traversed), so ggs failed with "Permission denied" while the deploy
+# user's own probe passed. Deploy rebuilds once with managed CPython under
+# the project and validates with the unit's HOME, printing uv's error.
+grep -q 'ensure_vllm_service_readable "$VLLM_PROJECT_DIR"' deploy.sh
+grep -q 'UV_PYTHON_INSTALL_DIR' scripts/setup-vllm.sh
+grep -q 'HOME="$STATE_DIR"' deploy.sh
+grep -q 'vllm_probe_output' deploy.sh
 
 test "$SERVICE_USER" = "ggs"
 test "$INSTALL_DIR" = "/opt/gguf-switchboard"

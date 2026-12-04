@@ -13,6 +13,7 @@ Group=ggs
 WorkingDirectory=/opt/gguf-switchboard
 Environment=RUST_LOG=info
 Environment=MODELS_DIR=/var/lib/gguf-switchboard/models
+Environment=HOME=/var/lib/gguf-switchboard
 ExecStart=/usr/local/bin/gguf-switchboard /opt/gguf-switchboard/config.toml
 Restart=on-failure
 RestartSec=5

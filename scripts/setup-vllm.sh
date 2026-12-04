@@ -5,6 +5,12 @@ set -euo pipefail
 UV_BIN="${UV_BIN:-/usr/local/bin/uv}"
 UV_INSTALL_URL="${UV_INSTALL_URL:-https://astral.sh/uv/install.sh}"
 VLLM_PROJECT_DIR="${VLLM_PROJECT_DIR:-/opt/vllm}"
+# Managed CPython belongs beside the runtime, not in the deploying user's home.
+# The service user starts with its own HOME and typically cannot traverse
+# /home/<deployer> (Ubuntu creates 0750 homes), so a venv whose interpreter
+# lives under ~<deployer>/.local/share/uv/python fails for ggs even though the
+# deploy user's own probe passes.
+export UV_PYTHON_INSTALL_DIR="${UV_PYTHON_INSTALL_DIR:-${VLLM_PROJECT_DIR}/.python}"
 # Release channel, mirroring LLAMA_RELEASE_CHANNEL semantics:
 #   stable  Track the locked/stable vLLM release in uv.lock (default).
 #           Deploys sync --frozen and never chase PyPI.
