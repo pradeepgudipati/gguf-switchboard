@@ -101,13 +101,18 @@ impl HardwareSummary {
     /// `vram_gb` is the fallback VRAM capacity when nvidia-smi is unavailable.
     pub fn probe(vram_gb: u32) -> Self {
         let gpus = crate::gpu::probe_all_gpus();
+        let fallback_mb = if gpus.is_empty() {
+            capacity_without_nvidia(has_non_nvidia_accelerator(), vram_gb)
+        } else {
+            0
+        };
         let total_vram_mb = if gpus.is_empty() {
-            u64::from(vram_gb.max(1)) * 1024
+            fallback_mb
         } else {
             gpus.iter().map(|g| g.total_mb).sum()
         };
         let free_vram_mb = if gpus.is_empty() {
-            u64::from(vram_gb.max(1)) * 1024
+            fallback_mb
         } else {
             gpus.iter().map(|g| g.free_mb).sum()
         };
@@ -147,9 +152,39 @@ impl HardwareSummary {
         self.free_vram_mb.saturating_sub(u64::from(reserve_mb))
     }
 
+    /// True when there is no GPU of any kind (and no `vram_gb` saying otherwise).
+    pub fn is_cpu_only(&self) -> bool {
+        self.gpus.is_empty() && self.total_vram_mb == 0
+    }
+
     /// True when more than one GPU is detected.
     pub fn is_multi_gpu(&self) -> bool {
         self.gpus.len() > 1
+    }
+}
+
+/// GPUs `nvidia-smi` does not report: Apple Metal, AMD/Intel (DRM render
+/// nodes), or an NVIDIA card whose tooling is broken.
+fn has_non_nvidia_accelerator() -> bool {
+    if cfg!(not(target_os = "linux")) {
+        return true;
+    }
+    let exists = |path: &str| std::path::Path::new(path).exists();
+    exists("/dev/kfd")
+        || exists("/proc/driver/nvidia")
+        || std::fs::read_dir("/dev/dri").is_ok_and(|entries| {
+            entries
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with("renderD"))
+        })
+}
+
+/// Assumed VRAM when `nvidia-smi` reports nothing: none on a CPU-only host.
+fn capacity_without_nvidia(accelerator: bool, vram_gb: u32) -> u64 {
+    if accelerator {
+        u64::from(vram_gb.max(1)) * 1024
+    } else {
+        0
     }
 }
 
@@ -976,6 +1011,54 @@ fn build_vllm_fallback_ladder(
     plans
 }
 
+/// CPU-only launch: no GPU layers, MTP or KV quantization, and batch flags
+/// left as configured. Context is the only thing reduced.
+fn build_cpu_ladder(
+    hardware: &HardwareSummary,
+    model: &ModelSummary,
+    config: &FitConfig,
+) -> Vec<FitPlan> {
+    let floor = model.context_floor.unwrap_or(0);
+    let (requested, minimum) = if is_embedding(model) {
+        // Leave half of the remaining RAM to the rest of the system.
+        let headroom = hardware.system_ram_mb.saturating_sub(model.file_size_mb) / 2;
+        (
+            model
+                .requested_context
+                .min(balanced_embedding_context(headroom)),
+            2048,
+        )
+    } else {
+        (model.requested_context, config.context_minimum().max(4096))
+    };
+    let requested = requested.max(floor);
+    let minimum = minimum.max(floor).min(requested);
+    let mut contexts = vec![requested, (requested / 2).max(minimum), minimum];
+    contexts.dedup();
+    contexts
+        .into_iter()
+        .enumerate()
+        .map(|(index, context_size)| FitPlan {
+            context_size,
+            ngl: if model.ngl_pinned {
+                model.pinned_ngl.unwrap_or(0)
+            } else {
+                0
+            },
+            split_mode: None,
+            tensor_split: None,
+            cache_type_k: None,
+            cache_type_v: None,
+            reason: format!("CPU-only launch {}: context {context_size}", index + 1),
+            attempt: index as u32 + 1,
+            batch_size: None,
+            ubatch_size: None,
+            mtp: false,
+            level: index as u8,
+        })
+        .collect()
+}
+
 // ── Fallback ladder construction ─────────────────────────────────────────────
 
 fn build_fallback_ladder(
@@ -983,6 +1066,9 @@ fn build_fallback_ladder(
     model: &ModelSummary,
     config: &FitConfig,
 ) -> Vec<FitPlan> {
+    if hardware.is_cpu_only() {
+        return build_cpu_ladder(hardware, model, config);
+    }
     if !is_embedding(model) {
         return build_level_ladder(hardware, model, config);
     }
@@ -2001,5 +2087,60 @@ mod minor_fix_tests {
                 "{args:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod cpu_only_tests {
+    use super::*;
+
+    fn cpu(ram_mb: u64) -> HardwareSummary {
+        HardwareSummary {
+            gpus: Vec::new(),
+            total_vram_mb: 0,
+            free_vram_mb: 0,
+            system_ram_mb: ram_mb,
+            hardware_fingerprint: "cpu-0mb".to_string(),
+        }
+    }
+
+    fn model(kind: &str) -> ModelSummary {
+        let mut m = ModelSummary::from_file("/x.gguf", Some(40), None, None, 8192, false, None)
+            .with_kind(kind)
+            .with_sizing(true, true, Some(1024));
+        m.file_size_mb = 600;
+        m
+    }
+
+    #[test]
+    fn capacity_is_zero_only_without_any_accelerator() {
+        assert_eq!(capacity_without_nvidia(false, 12), 0);
+        assert_eq!(capacity_without_nvidia(true, 12), 12288);
+    }
+
+    #[test]
+    fn pooling_models_run_on_cpu_sized_from_ram() {
+        for kind in ["embedding", "reranker"] {
+            let plans = build_fallback_ladder(&cpu(3000), &model(kind), &FitConfig::default());
+            // (3000 - 600) / 2 = 1200 MB of headroom.
+            assert_eq!(plans[0].context_size, 2048, "{kind}");
+            for plan in &plans {
+                assert_eq!(plan.ngl, 0);
+                assert_eq!((plan.batch_size, plan.ubatch_size), (None, None));
+                assert!(plan.cache_type_k.is_none() && !plan.mtp);
+            }
+        }
+        let roomy = build_fallback_ladder(&cpu(65536), &model("embedding"), &FitConfig::default());
+        assert_eq!(roomy[0].context_size, 8192);
+        assert_eq!(roomy.last().unwrap().context_size, 2048);
+    }
+
+    #[test]
+    fn chat_models_on_cpu_keep_their_context() {
+        let plans = build_fallback_ladder(&cpu(65536), &model("chat"), &FitConfig::default());
+        assert_eq!(
+            (plans[0].context_size, plans[0].ngl, plans[0].mtp),
+            (8192, 0, false)
+        );
     }
 }

@@ -6,6 +6,8 @@ Release notes for each version live in [`releases/`](releases/) and on [GitHub R
 
 - **Deploy ships current console pages** — `deploy.sh` rebuilds the embedded Swagger UI files when `swagger-ui-overrides/` changes; incremental builds used to keep serving the old ones.
 - **Metrics page** — `/swagger-ui/metrics.html` charts tokens, tokens/s and error rate over 1 hour to 30 days, with p95 latency and a per-model table. Backed by the new `GET /v1/metrics/summary` and `GET /v1/metrics/series`; HTTP outcomes of inference requests are now stored in SQLite for 30 days. `/v1/usage` is unchanged.
+- **CPU-only hosts** — detected instead of assuming a 12 GB GPU: `-ngl 0`, and embedding/reranker context sized from system RAM.
+
 - `[[models]].kv_cache_type` is now applied to llama.cpp launches; a `[defaults] context_size` other than 16384 caps automatic context sizing.
 
 - **VRAM is detected** — `vram_gb` is now an optional override; unset means the sum of all GPUs. `deploy.sh` stops writing `vram_gb`/`context_size`, and removes the values it wrote earlier. A `vram_gb` cap applies to the fit planner too (vLLM never below half of physical VRAM).

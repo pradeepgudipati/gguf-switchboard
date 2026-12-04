@@ -180,6 +180,13 @@ impl Scheduler {
             free_vram_mb = hw.free_vram_mb,
             "Detected GPU resources"
         );
+        if hw.is_cpu_only() {
+            info!(
+                system_ram_mb = hw.system_ram_mb,
+                "No GPU found: registry models run on CPU"
+            );
+            return;
+        }
         let usable =
             hw.usable_vram_mb(self.inner.config.fit.vram_reserve_mb * hw.gpus.len().max(1) as u32);
         for (id, cfg) in self.inner.models.read().iter() {
@@ -2149,7 +2156,7 @@ fn keep_configured_layout(
     vram_override: Option<u32>,
     configured_ngl: Option<u32>,
 ) {
-    if hardware.gpus.is_empty() && vram_override.is_none() {
+    if hardware.gpus.is_empty() && vram_override.is_none() && !hardware.is_cpu_only() {
         model.context_auto = false;
         model.ngl_pinned = true;
         model.pinned_ngl = model.pinned_ngl.or(configured_ngl);
