@@ -14,6 +14,10 @@
 #   FORCE_REBUILD=1 Rebuild even when the installed release is current
 #   LLAMA_RELEASE_CHANNEL=stable  Track manual vMAJOR.MINOR.PATCH releases (default)
 #   LLAMA_RELEASE_CHANNEL=nightly Track automated bNNNNN snapshots
+#   LLAMA_MAX_CANDIDATES=N        How many recent releases to try newest-first before
+#                                 giving up (default 5). When the newest stable tag is
+#                                 broken upstream, the script falls back to the previous
+#                                 stable tag automatically instead of aborting.
 #   LLAMA_BUILD_UI=ON             Build the bundled llama-server web UI (default OFF —
 #                                 the switchboard proxies the API and serves its own UI, so the
 #                                 embedded one is dead weight; OFF also dodges upstream
@@ -65,13 +69,7 @@ case "$LLAMA_RELEASE_CHANNEL" in
     ;;
 esac
 
-select_latest_release() {
-  if [[ "$LLAMA_RELEASE_CHANNEL" == "stable" ]]; then
-    latest_semver_llama_tag
-  else
-    latest_numbered_llama_tag
-  fi
-}
+LLAMA_MAX_CANDIDATES="${LLAMA_MAX_CANDIDATES:-5}"
 
 echo "==> Checking llama.cpp ${LLAMA_RELEASE_CHANNEL} release at ${LLAMA_DIR}"
 if [[ ! -d "${LLAMA_DIR}/.git" ]]; then
@@ -80,15 +78,32 @@ if [[ ! -d "${LLAMA_DIR}/.git" ]]; then
 fi
 cd "$LLAMA_DIR"
 release_check_failed=false
+all_tags=""
 if [[ "${SKIP_PULL:-0}" != "1" ]]; then
   if ! remote_tags="$(git ls-remote --tags --refs origin "$release_pattern")"; then
     release_check_failed=true
-    latest_release=""
   else
-    latest_release="$(printf '%s\n' "$remote_tags" | awk -F/ '{ print $3 }' | select_latest_release)"
+    all_tags="$(printf '%s\n' "$remote_tags" | awk -F/ '{ print $3 }')"
   fi
 else
-  latest_release="$(git tag --list "$release_pattern" | select_latest_release)"
+  all_tags="$(git tag --list "$release_pattern")"
+fi
+
+candidates=()
+if [[ "$release_check_failed" != "true" && -n "$all_tags" ]]; then
+  if [[ "$LLAMA_RELEASE_CHANNEL" == "stable" ]]; then
+    while IFS= read -r line; do
+      [[ -n "$line" ]] && candidates+=("$line")
+    done < <(printf '%s\n' "$all_tags" | list_semver_llama_tags_desc | head -n "$LLAMA_MAX_CANDIDATES")
+  else
+    while IFS= read -r line; do
+      [[ -n "$line" ]] && candidates+=("$line")
+    done < <(printf '%s\n' "$all_tags" | list_numbered_llama_tags_desc | head -n "$LLAMA_MAX_CANDIDATES")
+  fi
+fi
+latest_release=""
+if [[ "${#candidates[@]}" -gt 0 ]]; then
+  latest_release="${candidates[0]}"
 fi
 
 runtime_ready=false
@@ -134,10 +149,6 @@ if [[ "${FORCE_REBUILD:-0}" != "1" ]] && ! llama_update_required "$installed_rel
   exit 0
 fi
 
-echo "==> Updating llama.cpp ${installed_release:-not installed} → $latest_release"
-if ! git rev-parse --verify --quiet "refs/tags/$latest_release" >/dev/null; then
-  git fetch --depth 1 origin "refs/tags/$latest_release:refs/tags/$latest_release"
-fi
 # A prior sudo run in this tree leaves .git/objects root-owned and `git
 # stash` then dies with `insufficient permission ... .git/objects`.
 # Self-heal ownership (same class of issue as the root-owned build/ dir).
@@ -169,7 +180,6 @@ if [[ -n "$(git status --porcelain)" ]]; then
   LLAMA_STASH_REF="$(git rev-parse -q --verify refs/stash || true)"
   echo "    Stashed. (Recover: git stash show --name-only ${LLAMA_STASH_REF:-stash@{0}} / git stash pop)"
 fi
-git checkout --detach "$latest_release"
 
 echo "==> Checking CUDA toolchain"
 need nvcc
@@ -181,7 +191,6 @@ need ldd
 nvcc --version
 nvidia-smi
 
-echo "==> Configuring CUDA build"
 # ccache turns tag-to-tag llama.cpp rebuilds from from-scratch into
 # incremental (only changed translation units recompile). deploy.sh installs
 # it; standalone runs without it simply don't get the cache. An explicit
@@ -189,35 +198,107 @@ echo "==> Configuring CUDA build"
 if command -v ccache >/dev/null 2>&1; then
   export GGML_CCACHE="${GGML_CCACHE:-ON}"
 fi
-# A previous `sudo cmake --build` (or sudo invocation of this script) leaves a
-# root-owned build/ tree that a plain `rm -rf` cannot remove (Permission
-# denied). Retry with sudo so a normal-user re-run self-heals instead of
-# failing mid-deploy.
-if [[ -d build ]]; then
-  if ! rm -rf build 2>/dev/null; then
-    echo "==> build/ not writable (likely root-owned from a prior sudo build); removing with sudo..."
-    sudo rm -rf build
+
+echo "==> Latest ${LLAMA_RELEASE_CHANNEL} release is $latest_release; trying up to ${#candidates[@]} candidate(s) newest-first."
+built_release=""
+failed_candidates=()
+for idx in "${!candidates[@]}"; do
+  candidate="${candidates[$idx]}"
+  # Never downgrade past the installed release on a normal run: once the
+  # loop reaches the installed (working) version, newer candidates have all
+  # failed, so keep it without rebuilding. FORCE_REBUILD=1 opts out.
+  if [[ "${FORCE_REBUILD:-0}" != "1" && -n "$installed_release" && "$candidate" == "$installed_release" ]]; then
+    if [[ "$runtime_ready" == "true" ]]; then
+      if [[ "${#failed_candidates[@]}" -gt 0 ]]; then
+        echo "WARNING: newer ${LLAMA_RELEASE_CHANNEL} candidate(s) ${failed_candidates[*]} failed to build; keeping existing runtime ${installed_release}." >&2
+      fi
+      echo "==> llama.cpp already at newest buildable release ($installed_release); skipping rebuild."
+      exit 0
+    fi
   fi
+  if [[ "${FORCE_REBUILD:-0}" != "1" && -n "$installed_release" && "$candidate" != "$installed_release" ]]; then
+    same_channel=false
+    if [[ "$candidate" == v* && "$installed_release" == v* ]]; then same_channel=true; fi
+    if [[ "$candidate" == b* && "$installed_release" == b* ]]; then same_channel=true; fi
+    if [[ "$same_channel" == "true" ]] && llama_tag_version_gt "$installed_release" "$candidate"; then
+      # Remaining candidates are all older than what is installed: stop.
+      if [[ "${#failed_candidates[@]}" -gt 0 ]]; then
+        echo "WARNING: newer ${LLAMA_RELEASE_CHANNEL} candidate(s) ${failed_candidates[*]} failed to build; keeping existing runtime ${installed_release}." >&2
+      fi
+      echo "==> llama.cpp already at newest buildable release ($installed_release); skipping rebuild."
+      exit 0
+    fi
+  fi
+
+  echo "==> Trying llama.cpp candidate $candidate ($((idx + 1))/${#candidates[@]})..."
+  if ! git rev-parse --verify --quiet "refs/tags/$candidate" >/dev/null; then
+    if ! git fetch --depth 1 origin "refs/tags/$candidate:refs/tags/$candidate"; then
+      echo "WARNING: could not fetch tag $candidate; trying previous release..." >&2
+      failed_candidates+=("$candidate")
+      continue
+    fi
+  fi
+  if ! git checkout --quiet --detach "$candidate"; then
+    echo "WARNING: could not check out $candidate; trying previous release..." >&2
+    failed_candidates+=("$candidate")
+    continue
+  fi
+  # A previous `sudo cmake --build` (or sudo invocation of this script) leaves a
+  # root-owned build/ tree that a plain `rm -rf` cannot remove (Permission
+  # denied). Retry with sudo so a normal-user re-run self-heals instead of
+  # failing mid-deploy.
+  if [[ -d build ]]; then
+    if ! rm -rf build 2>/dev/null; then
+      echo "==> build/ not writable (likely root-owned from a prior sudo build); removing with sudo..."
+      sudo rm -rf build
+    fi
+  fi
+  echo "==> Configuring CUDA build ($candidate)"
+  if ! cmake -B build \
+    -DGGML_CUDA=ON \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DLLAMA_BUILD_UI="${LLAMA_BUILD_UI:-OFF}" \
+    -DLLAMA_USE_PREBUILT_UI="${LLAMA_USE_PREBUILT_UI:-OFF}"; then
+    echo "WARNING: llama.cpp $candidate failed to configure; trying previous release..." >&2
+    failed_candidates+=("$candidate")
+    continue
+  fi
+  echo "==> Building ($candidate)"
+  if ! cmake --build build -j"$(nproc)"; then
+    echo "WARNING: llama.cpp $candidate failed to build; trying previous release..." >&2
+    failed_candidates+=("$candidate")
+    continue
+  fi
+  # If this script was run via sudo, the fresh build/ tree is root-owned and the
+  # next normal-user run would hit Permission denied again. Hand it back to the
+  # invoking user so normal-user re-runs keep working.
+  if [[ "${EUID:-$(id -u)}" -eq 0 && -n "${SUDO_USER:-}" ]] && id "$SUDO_USER" >/dev/null 2>&1; then
+    echo "==> Restoring build/ ownership to ${SUDO_USER} (script was run via sudo)..."
+    chown -R "$SUDO_USER" build
+  fi
+  echo "==> Verifying CUDA backend (build tree, $candidate)"
+  if ! ./build/bin/llama-server --list-devices >/dev/null 2>&1; then
+    echo "WARNING: llama.cpp $candidate built but CUDA verification failed; trying previous release..." >&2
+    failed_candidates+=("$candidate")
+    continue
+  fi
+  built_release="$candidate"
+  break
+done
+
+if [[ -z "$built_release" ]]; then
+  if [[ "$runtime_ready" == "true" ]]; then
+    echo "WARNING: all ${#candidates[@]} ${LLAMA_RELEASE_CHANNEL} candidate(s) failed to build; keeping existing runtime ${installed_release:-installed}." >&2
+    exit 0
+  fi
+  echo "ERROR: all ${#candidates[@]} ${LLAMA_RELEASE_CHANNEL} candidate(s) failed to build and no working runtime is installed." >&2
+  exit 1
 fi
-cmake -B build \
-  -DGGML_CUDA=ON \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DLLAMA_BUILD_UI="${LLAMA_BUILD_UI:-OFF}" \
-  -DLLAMA_USE_PREBUILT_UI="${LLAMA_USE_PREBUILT_UI:-OFF}"
 
-echo "==> Building"
-cmake --build build -j"$(nproc)"
-
-# If this script was run via sudo, the fresh build/ tree is root-owned and the
-# next normal-user run would hit Permission denied again. Hand it back to the
-# invoking user so normal-user re-runs keep working.
-if [[ "${EUID:-$(id -u)}" -eq 0 && -n "${SUDO_USER:-}" ]] && id "$SUDO_USER" >/dev/null 2>&1; then
-  echo "==> Restoring build/ ownership to ${SUDO_USER} (script was run via sudo)..."
-  chown -R "$SUDO_USER" build
+if [[ "$built_release" != "$latest_release" ]]; then
+  echo "WARNING: latest ${LLAMA_RELEASE_CHANNEL} release $latest_release failed to build (tried: ${failed_candidates[*]}); installed $built_release instead." >&2
 fi
-
-echo "==> Verifying CUDA backend (build tree)"
-./build/bin/llama-server --list-devices
+echo "==> Updating llama.cpp ${installed_release:-not installed} → $built_release (latest ${LLAMA_RELEASE_CHANNEL} is $latest_release)"
 
 service_was_active=0
 if [[ "${SKIP_SERVICE:-0}" != "1" ]] && service_installed; then
@@ -263,7 +344,7 @@ echo "==> Verifying installed CUDA backend"
 "$INSTALLED_BIN" --list-devices
 
 marker_tmp="$(mktemp)"
-printf '%s\n' "$latest_release" >"$marker_tmp"
+printf '%s\n' "$built_release" >"$marker_tmp"
 sudo mkdir -p "$(dirname "$RELEASE_MARKER")"
 sudo install -o root -g root -m 644 "$marker_tmp" "$RELEASE_MARKER"
 rm -f "$marker_tmp"
@@ -278,4 +359,4 @@ elif [[ "${service_was_active}" -eq 1 ]]; then
 fi
 
 echo
-echo "DONE: ${INSTALLED_BIN} refreshed (CUDA)"
+echo "DONE: ${INSTALLED_BIN} refreshed (CUDA) at $built_release"

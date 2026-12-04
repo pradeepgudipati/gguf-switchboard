@@ -25,6 +25,22 @@ latest_stable_llama="$({
 } | latest_semver_llama_tag)"
 assert_eq "v0.1.10" "$latest_stable_llama" "latest semantic llama.cpp release"
 
+stable_desc="$({
+    printf '%s\n' v0.1.2 v0.1.10 v0.2.0-rc1 b1001 invalid v0.1.9 v0.1.10
+} | list_semver_llama_tags_desc | tr '\n' ' ')"
+assert_eq "v0.1.10 v0.1.9 v0.1.2 " "$stable_desc" "stable tags listed newest-first deduped"
+
+numbered_desc="$({
+    printf '%s\n' b999 b1001 b1000 v0.1.2 invalid b1001
+} | list_numbered_llama_tags_desc | tr '\n' ' ')"
+assert_eq "b1001 b1000 b999 " "$numbered_desc" "numbered tags listed newest-first deduped"
+
+llama_tag_version_gt "v0.1.10" "v0.1.9"
+! llama_tag_version_gt "v0.1.9" "v0.1.10"
+! llama_tag_version_gt "v0.1.10" "v0.1.10"
+llama_tag_version_gt "b1001" "b1000"
+! llama_tag_version_gt "" "b1000"
+
 llama_update_required "b1000" "b1001" true
 ! llama_update_required "b1001" "b1001" true
 llama_update_required "b1001" "b1001" false

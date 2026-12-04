@@ -1476,6 +1476,10 @@ if [[ "$SKIP_LLAMA_CPP" != "true" ]]; then
             LLAMA_DEPLOY_STATUS="current; no rebuild; $LLAMA_RELEASE_CHANNEL"
         elif grep -q 'release check failed; keeping' "$LLAMA_DEPLOY_LOG"; then
             LLAMA_DEPLOY_STATUS="retained; update check unavailable; $LLAMA_RELEASE_CHANNEL"
+        elif grep -q 'keeping existing runtime' "$LLAMA_DEPLOY_LOG"; then
+            LLAMA_DEPLOY_STATUS="failed; kept existing; $LLAMA_RELEASE_CHANNEL"
+        elif grep -q 'failed to build (tried:' "$LLAMA_DEPLOY_LOG"; then
+            LLAMA_DEPLOY_STATUS="updated with fallback; $LLAMA_RELEASE_CHANNEL"
         else
             LLAMA_DEPLOY_STATUS="updated; $LLAMA_RELEASE_CHANNEL"
         fi
