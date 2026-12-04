@@ -207,6 +207,86 @@ async fn models_list_and_get_agree_on_shape() {
 }
 
 #[tokio::test]
+async fn models_list_filters_by_kind_query_param() {
+    let (server, scheduler, fake_a, fake_b) = endpoint_server().await;
+
+    let model_ids = |body: &Value| -> Vec<String> {
+        body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["id"].as_str().map(str::to_string))
+            .collect()
+    };
+
+    // A single `kind` value must not be mistaken for a sequence.
+    let (status, only_emb) = get_json(server.clone(), "/v1/models?kind=embedding").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(model_ids(&only_emb), vec!["model-emb"]);
+
+    // Comma-separated and repeated forms both select multiple kinds.
+    for path in [
+        "/v1/models?kind=chat,embedding",
+        "/v1/models?kind=chat&kind=embedding",
+    ] {
+        let (status, body) = get_json(server.clone(), path).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        let ids = model_ids(&body);
+        assert!(ids.contains(&"model-a".to_string()), "{path}: {ids:?}");
+        assert!(ids.contains(&"model-b".to_string()), "{path}: {ids:?}");
+        assert!(ids.contains(&"model-emb".to_string()), "{path}: {ids:?}");
+    }
+
+    // `all` (the Swagger dropdown's first option) disables filtering.
+    let (status, every) = get_json(server.clone(), "/v1/models?kind=all").await;
+    assert_eq!(status, StatusCode::OK);
+    let ids = model_ids(&every);
+    assert!(ids.contains(&"model-a".to_string()), "{ids:?}");
+    assert!(ids.contains(&"model-b".to_string()), "{ids:?}");
+    assert!(ids.contains(&"model-emb".to_string()), "{ids:?}");
+
+    scheduler.shutdown().await.unwrap();
+    drop((fake_a, fake_b));
+}
+
+#[tokio::test]
+async fn models_kind_param_is_documented_as_swagger_enum() {
+    let (server, scheduler, fake_a, fake_b) = endpoint_server().await;
+
+    let (status, spec) = get_json(server, "/api-docs/openapi.json").await;
+    assert_eq!(status, StatusCode::OK);
+    let param = spec["paths"]["/v1/models"]["get"]["parameters"]
+        .as_array()
+        .expect("parameters array")
+        .iter()
+        .find(|p| p["name"] == "kind")
+        .expect("kind parameter documented");
+    // The enum must be inlined on the parameter (not behind a `$ref`) so the
+    // Swagger UI parameter row can render a dropdown.
+    let values: Vec<&str> = param["schema"]["enum"]
+        .as_array()
+        .expect("kind schema enum (drives the Swagger dropdown)")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(
+        values,
+        vec![
+            "all",
+            "chat",
+            "coder",
+            "vision",
+            "decision",
+            "embedding",
+            "reranker"
+        ]
+    );
+
+    scheduler.shutdown().await.unwrap();
+    drop((fake_a, fake_b));
+}
+
+#[tokio::test]
 async fn health_and_status_share_liveness_shape() {
     let (server, scheduler, fake_a, fake_b) = endpoint_server().await;
 

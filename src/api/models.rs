@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, RawQuery, State};
 use axum::http::StatusCode;
 use axum::http::header;
 use axum::response::IntoResponse;
@@ -13,24 +13,69 @@ use crate::errors::RuntimeError;
 use crate::state::AppState;
 use crate::types::{ListModelsResponse, ModelInfo, RuntimeProfileInfo};
 
+/// Filter values accepted by `GET /v1/models?kind=`.
+///
+/// Documented as an enum so Swagger UI renders a dropdown (`All` + every known
+/// kind) instead of a free-text array input. `All` means "no filter".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelKindFilter {
+    /// No filter: list every configured model.
+    All,
+    Chat,
+    Coder,
+    Vision,
+    Decision,
+    Embedding,
+    Reranker,
+}
+
+/// Documentation-only description of the `kind` query parameter (used by
+/// `utoipa` for the OpenAPI spec). The handler parses the raw query string
+/// because `serde_urlencoded` cannot deserialize `?kind=chat` into a
+/// `Vec<String>` — see [`normalize_kinds`].
 #[derive(Debug, Default, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct ListModelsQuery {
-    /// Filter by model kind (case-insensitive). Repeatable or comma-separated,
-    /// e.g. `?kind=chat` or `?kind=chat,embedding`. Known kinds: `chat`,
-    /// `coder`, `vision`, `decision`, `embedding`, `reranker`.
-    #[param(example = "chat")]
-    pub kind: Option<Vec<String>>,
+    /// Filter by model kind (case-insensitive). Pick `all` for no filter.
+    /// The API also accepts comma-separated (`?kind=chat,embedding`) and
+    /// repeated (`?kind=chat&kind=embedding`) values when called directly.
+    // Inline the enum so Swagger UI sees `schema.enum` directly and renders a
+    // dropdown (a `$ref` would leak an unregistered component instead).
+    #[param(inline)]
+    pub kind: Option<ModelKindFilter>,
 }
 
-/// Split repeatable / comma-separated `kind` values into normalized tokens.
-fn normalize_kinds(raw: Option<Vec<String>>) -> Vec<String> {
-    raw.unwrap_or_default()
-        .iter()
-        .flat_map(|v| v.split(','))
-        .map(|s| s.trim().to_lowercase())
-        .filter(|s| !s.is_empty())
-        .collect()
+/// Split repeatable / comma-separated `kind` values from a raw query string
+/// into normalized tokens.
+///
+/// The query string is parsed by hand rather than with `Query<ListModelsQuery>`:
+/// axum's `Query` extractor is backed by `serde_urlencoded`, which cannot
+/// deserialize either `?kind=chat` or `?kind=chat&kind=embedding` into a
+/// `Vec<String>` (it rejects the former with `invalid type: string "chat",
+/// expected a sequence`).
+/// `all` (or any list containing it) means "no filter" and yields an empty
+/// token list.
+fn normalize_kinds(raw: Option<&str>) -> Vec<String> {
+    let Some(raw) = raw else {
+        return Vec::new();
+    };
+    let mut kinds = Vec::new();
+    for (key, value) in url::form_urlencoded::parse(raw.as_bytes()) {
+        if key != "kind" {
+            continue;
+        }
+        for part in value.split(',') {
+            let part = part.trim().to_lowercase();
+            if !part.is_empty() {
+                kinds.push(part);
+            }
+        }
+    }
+    if kinds.iter().any(|k| k == "all") {
+        return Vec::new();
+    }
+    kinds
 }
 
 /// List all configured models.
@@ -46,9 +91,9 @@ fn normalize_kinds(raw: Option<Vec<String>>) -> Vec<String> {
 )]
 pub async fn list_models(
     State(state): State<Arc<AppState>>,
-    Query(query): Query<ListModelsQuery>,
+    RawQuery(raw_query): RawQuery,
 ) -> Result<Json<ListModelsResponse>, RuntimeError> {
-    let kinds = normalize_kinds(query.kind);
+    let kinds = normalize_kinds(raw_query.as_deref());
     let throughput = state.token_db.throughput_by_model().unwrap_or_default();
     let mut models = Vec::new();
     for id in state.scheduler.model_ids() {
@@ -286,19 +331,35 @@ mod list_models_query_tests {
 
     #[test]
     fn normalizes_single_value_case_insensitive() {
-        assert_eq!(normalize_kinds(Some(vec!["Chat".into()])), vec!["chat"]);
+        assert_eq!(normalize_kinds(Some("kind=Chat")), vec!["chat"]);
     }
 
     #[test]
     fn normalizes_comma_separated_and_repeated() {
         assert_eq!(
-            normalize_kinds(Some(vec!["chat, embedding".into(), "RERANKER".into()])),
+            normalize_kinds(Some("kind=chat,embedding&kind=RERANKER")),
             vec!["chat", "embedding", "reranker"]
         );
     }
 
     #[test]
+    fn normalizes_percent_encoding_and_ignores_other_params() {
+        assert_eq!(
+            normalize_kinds(Some("foo=bar&kind=chat%2Cembedding")),
+            vec!["chat", "embedding"]
+        );
+    }
+
+    #[test]
     fn normalizes_blank_to_empty() {
-        assert!(normalize_kinds(Some(vec![" , ".into()])).is_empty());
+        assert!(normalize_kinds(Some("kind=%20,%20")).is_empty());
+    }
+
+    #[test]
+    fn all_means_no_filter() {
+        assert!(normalize_kinds(Some("kind=all")).is_empty());
+        assert!(normalize_kinds(Some("kind=ALL")).is_empty());
+        assert!(normalize_kinds(Some("kind=chat,all")).is_empty());
+        assert!(normalize_kinds(Some("kind=chat&kind=all")).is_empty());
     }
 }

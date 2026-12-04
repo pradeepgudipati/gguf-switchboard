@@ -48,6 +48,7 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 utoipa = { version = "5", features = ["axum_extras"] }
 utoipa-swagger-ui = { version = "9", features = ["axum"] }
 sysinfo = { version = "0.33", default-features = false, features = ["system"] }
+url = "2"
 
 [dev-dependencies]
 tokio-test = "0.4"
