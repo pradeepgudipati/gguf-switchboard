@@ -14,6 +14,8 @@
 #   --migrate-models   Copy legacy ~/models into /var/lib/gguf-switchboard/models
 #   --skip-llama-cpp   Keep the installed llama.cpp runtime without rebuilding it
 #   --skip-vllm        Keep the installed vLLM runtime without synchronizing it
+#   --reinstall-llama-cpp  Wipe /opt/llama.cpp and rebuild from a clean clone
+#   --reinstall-vllm       Wipe the vLLM venv and re-sync from the lockfile
 #
 set -euo pipefail
 
@@ -210,6 +212,98 @@ ensure_llama_source_dir() {
         echo "    NOTE: legacy checkout at ${owner_home}/llama.cpp is no longer used by deploy."
         echo "          After a successful build from $LLAMA_DIR, remove it (or keep it for reference)."
     fi
+}
+
+# Forced clean reinstall of the managed llama.cpp source tree. Refuses when
+# the tree holds stashed work (rm -rf would destroy the recovery data);
+# with an explicit LLAMA_DIR override it does nothing (caller's tree).
+reinstall_llama_source() {
+    [[ "$REINSTALL_LLAMA_CPP" == "true" ]] || return 0
+    if [[ "$LLAMA_DIR_MANAGED" != "true" ]]; then
+        echo "==> --reinstall-llama-cpp ignores explicit LLAMA_DIR=$LLAMA_DIR (remove it manually)." >&2
+        return 0
+    fi
+    if [[ -d "$LLAMA_DIR/.git" ]] && git -C "$LLAMA_DIR" stash list 2>/dev/null | grep -q .; then
+        echo "ERROR: $LLAMA_DIR has stashed changes (--reinstall would destroy them)." >&2
+        echo "       Recover or drop them first: git -C $LLAMA_DIR stash list" >&2
+        exit 1
+    fi
+    if [[ -d "$LLAMA_DIR" ]]; then
+        echo "==> Removing $LLAMA_DIR for a clean reinstall..."
+        rm -rf "$LLAMA_DIR" 2>/dev/null || sudo rm -rf "$LLAMA_DIR"
+    fi
+    LLAMA_FORCE_REBUILD=1
+}
+
+# True when $1 looks like a vLLM install: a venv containing the vllm package,
+# or a uv project depending on vllm. Guards the legacy-cleanup prompt so a
+# generic ~/.venv belonging to something else is never offered for deletion.
+looks_like_vllm_install() {
+    local dir="$1"
+    [[ -d "$dir" ]] || return 1
+    if [[ -f "$dir/pyvenv.cfg" ]] && compgen -G "$dir/lib/python*/site-packages/vllm" >/dev/null; then
+        return 0
+    fi
+    if [[ -f "$dir/pyproject.toml" ]] && grep -qi 'vllm' "$dir/pyproject.toml" 2>/dev/null; then
+        return 0
+    fi
+    return 1
+}
+
+# Offer to delete superseded installs once the /opt trees are verified good.
+# Non-interactive shells only get a report (never delete). Destructive, so the
+# default is No; the managed /opt trees themselves are never candidates.
+prompt_cleanup_legacy_installs() {
+    local owner_home=""
+    owner_home="$(getent passwd "$DEPLOY_OWNER" | cut -d: -f6 2>/dev/null || true)"
+    local legacy_llama=""
+    if [[ -n "$owner_home" && -d "${owner_home}/llama.cpp" && "${owner_home}/llama.cpp" != "$LLAMA_DIR" ]]; then
+        legacy_llama="${owner_home}/llama.cpp"
+    fi
+    local -a legacy_vllm=()
+    local -a candidates=(/opt/vllm /usr/local/vllm)
+    if [[ -n "$owner_home" ]]; then
+        candidates+=("${owner_home}/vllm" "${owner_home}/vllm-runtime" "${owner_home}/.venv")
+    fi
+    local candidate=""
+    for candidate in ${candidates[@]+"${candidates[@]}"}; do
+        [[ -d "$candidate" ]] || continue
+        [[ "$candidate" != "$VLLM_PROJECT_DIR" ]] || continue
+        if looks_like_vllm_install "$candidate"; then
+            legacy_vllm+=("$candidate")
+        fi
+    done
+
+    if [[ -z "$legacy_llama" && "${#legacy_vllm[@]}" -eq 0 ]]; then
+        return 0
+    fi
+
+    echo "==> Legacy installs found (superseded by the /opt trees):"
+    if [[ -n "$legacy_llama" ]]; then
+        echo "    llama.cpp source: $legacy_llama ($(sudo du -sh "$legacy_llama" 2>/dev/null | cut -f1))"
+    fi
+    for candidate in ${legacy_vllm[@]+"${legacy_vllm[@]}"}; do
+        echo "    vLLM install:     $candidate ($(sudo du -sh "$candidate" 2>/dev/null | cut -f1))"
+    done
+    if [[ ! -t 0 ]]; then
+        echo "    (Non-interactive shell: leaving them in place. Re-run interactively to remove.)"
+        return 0
+    fi
+    local reply=""
+    read -r -p "Delete the legacy installs above? [y/N] " reply || true
+    if [[ "${reply:-N}" =~ ^[Yy]$ ]]; then
+        if [[ -n "$legacy_llama" ]]; then
+            sudo rm -rf "$legacy_llama"
+            echo "    Removed $legacy_llama"
+        fi
+        for candidate in ${legacy_vllm[@]+"${legacy_vllm[@]}"}; do
+            sudo rm -rf "$candidate"
+            echo "    Removed $candidate"
+        done
+    else
+        echo "    Keeping legacy installs."
+    fi
+    return 0
 }
 
 # Root-owned files (from `sudo` runs) break the ggs service user at runtime.
@@ -958,6 +1052,9 @@ SKIP_PULL=false
 MIGRATE_MODELS=false
 SKIP_LLAMA_CPP=false
 SKIP_VLLM=false
+REINSTALL_LLAMA_CPP=false
+REINSTALL_VLLM=false
+LLAMA_FORCE_REBUILD=0
 for arg in "$@"; do
     case "$arg" in
         --refresh-models)
@@ -974,6 +1071,12 @@ for arg in "$@"; do
             ;;
         --skip-vllm)
             SKIP_VLLM=true
+            ;;
+        --reinstall-llama-cpp)
+            REINSTALL_LLAMA_CPP=true
+            ;;
+        --reinstall-vllm)
+            REINSTALL_VLLM=true
             ;;
         -h|--help)
             cat <<EOF
@@ -994,6 +1097,9 @@ Options:
   --migrate-models   Copy legacy ~/models into $MODELS_DIR (never deletes)
   --skip-llama-cpp   Do not build/update llama.cpp during this deployment
   --skip-vllm        Do not install/update the isolated vLLM environment
+  --reinstall-llama-cpp  Wipe /opt/llama.cpp and rebuild from a clean clone
+                         (implies FORCE_REBUILD=1 unless overridden)
+  --reinstall-vllm   Wipe the vLLM venv and re-sync from the lockfile
 
 Environment:
   MODELS_DIR / DISCOVER_MODELS_DIR   Override discover scan dirs (comma-separated)
@@ -1140,6 +1246,7 @@ if command -v apt-get >/dev/null 2>&1; then
 fi
 
 if [[ "$SKIP_LLAMA_CPP" != "true" ]]; then
+    reinstall_llama_source
     ensure_llama_source_dir
     echo "==> Checking CUDA llama.cpp release..."
     # A prior `sudo cmake --build` in the llama.cpp tree leaves a root-owned
@@ -1160,7 +1267,7 @@ if [[ "$SKIP_LLAMA_CPP" != "true" ]]; then
     [[ "$SKIP_PULL" == "true" ]] && llama_skip_pull=1
     LLAMA_DEPLOY_LOG="$(mktemp)"
     if SKIP_SERVICE=1 SKIP_PULL="$llama_skip_pull" LLAMA_RELEASE_CHANNEL="$LLAMA_RELEASE_CHANNEL" \
-        LLAMA_DIR="$LLAMA_DIR" \
+        LLAMA_DIR="$LLAMA_DIR" FORCE_REBUILD="${FORCE_REBUILD:-$LLAMA_FORCE_REBUILD}" \
         "$SOURCE_DIR/scripts/update-llama-cpp.sh" 2>&1 | tee "$LLAMA_DEPLOY_LOG"; then
         if grep -q 'already current' "$LLAMA_DEPLOY_LOG"; then
             LLAMA_DEPLOY_STATUS="current; no rebuild; $LLAMA_RELEASE_CHANNEL"
@@ -1258,6 +1365,10 @@ write_system_config
 
 if [[ "$SKIP_VLLM" != "true" ]]; then
     echo "==> Checking vLLM ${VLLM_RELEASE_CHANNEL} release at ${VLLM_PROJECT_DIR}..."
+    if [[ "$REINSTALL_VLLM" == "true" && -d "$VLLM_PROJECT_DIR/.venv" ]]; then
+        echo "==> Removing $VLLM_PROJECT_DIR/.venv for a clean reinstall..."
+        rm -rf "$VLLM_PROJECT_DIR/.venv" 2>/dev/null || sudo rm -rf "$VLLM_PROJECT_DIR/.venv"
+    fi
     VLLM_DEPLOY_LOG="$(mktemp)"
     VLLM_RELEASE_CHANNEL="$VLLM_RELEASE_CHANNEL" \
         ensure_vllm_current "$VLLM_PROJECT_DIR" 2>&1 | tee "$VLLM_DEPLOY_LOG"
@@ -1305,6 +1416,7 @@ if ! registry_has_model_candidates "$MODELS_FILE"; then
     echo "==> Service unit installed but not started (no models yet)."
     echo "    After pulling models: ./deploy.sh --refresh-models"
     print_current_deployment_summary "stopped; no models indexed"
+    prompt_cleanup_legacy_installs || true
     exit 0
 fi
 
@@ -1394,6 +1506,7 @@ for i in {1..30}; do
             echo "    ggs restart   (or: sudo systemctl restart gguf-switchboard)"
         fi
         print_current_deployment_summary "running"
+        prompt_cleanup_legacy_installs || true
         exit 0
     fi
     echo "    waiting... ($i/30)"

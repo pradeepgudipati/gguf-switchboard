@@ -77,6 +77,8 @@ corresponding update check.
 | `--refresh-models` | Discover from an alternate directory while still registering the canonical `models_dir` |
 | `--skip-llama-cpp` | Skip the llama.cpp update check entirely |
 | `--skip-vllm` | Skip the vLLM update check entirely |
+| `--reinstall-llama-cpp` | Wipe `/opt/llama.cpp` and rebuild from a clean clone |
+| `--reinstall-vllm` | Wipe the vLLM venv and re-sync from the lockfile |
 
 ```bash
 # Optional: copy legacy ~/models into the system models dir

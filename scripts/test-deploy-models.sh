@@ -147,6 +147,8 @@ grep -q 'WorkingDirectory=/opt/gguf-switchboard' gguf-switchboard.service
 grep -q 'MODELS_DIR=/var/lib/gguf-switchboard/models' gguf-switchboard.service
 grep -q 'Description=GGUF Switchboard - local llama.cpp and vLLM model router' gguf-switchboard.service
 grep -q 'Description=GGUF Switchboard - local llama.cpp and vLLM model router' deploy.sh
+grep -q -- '--reinstall-llama-cpp' deploy.sh
+grep -q -- '--reinstall-vllm' deploy.sh
 
 GGUF_SWITCHBOARD_DEPLOY_LIB=1 source ./deploy.sh
 
