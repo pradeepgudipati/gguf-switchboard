@@ -261,6 +261,39 @@ UV_BIN="$fake_uv" VLLM_PROJECT_DIR="$test_vllm_project" \
 test "$(registry_vllm_project "$dead_registry")" = "$test_vllm_project"
 grep -q 'vllm_project is stale' "$TMP/dead-fix.log"
 
+# A bare command name (`uv` is what model discovery writes) is pinned to an
+# absolute path: the unit starts without a login shell, and the access check
+# runs `test -x` on the stored value, which never does a PATH lookup. The uv
+# deploy manages wins over an earlier entry on the deploy user's PATH, since
+# that is the one installed for the service user that built the runtime.
+bare_dir="$TMP/bare-bin"
+managed_dir="$TMP/managed-bin"
+mkdir -p "$bare_dir" "$managed_dir"
+cp "$fake_uv" "$bare_dir/uv"
+cp "$fake_uv" "$managed_dir/uv"
+chmod +x "$bare_dir/uv" "$managed_dir/uv"
+bare_registry="$TMP/bare-command-defaults.toml"
+cat >"$bare_registry" <<EOF
+[defaults]
+vllm_command = "uv"
+vllm_project = "$test_vllm_project"
+EOF
+PATH="$bare_dir:$PATH" UV_BIN="$managed_dir/uv" VLLM_PROJECT_DIR="$test_vllm_project" \
+    configure_vllm_defaults "$bare_registry" >"$TMP/bare-fix.log"
+grep -qx "vllm_command = \"$managed_dir/uv\"" "$bare_registry"
+grep -q 'is a bare name; pinning it' "$TMP/bare-fix.log"
+test "$(PATH="$bare_dir:$PATH" resolve_registry_command uv)" = "$bare_dir/uv"
+
+# Retirement must run before the registry repair. Retiring afterwards deletes
+# the venv that configure_vllm_defaults just validated, which is how a stale
+# vllm_project survived a deploy that had already removed its runtime.
+retire_call_line="$(grep -n 'retire_legacy_vllm_runtime "\$VLLM_PROJECT_DIR"' deploy.sh | head -1 | cut -d: -f1)"
+configure_call_line="$(grep -n '^configure_vllm_defaults "\$MODELS_FILE"$' deploy.sh | head -1 | cut -d: -f1)"
+test -n "$retire_call_line"
+test -n "$configure_call_line"
+test "$retire_call_line" -lt "$configure_call_line"
+test "$(grep -c 'retire_legacy_vllm_runtime "\$VLLM_PROJECT_DIR"' deploy.sh)" -eq 1
+
 # Legacy retirement mirrors llama.cpp: the superseded in-tree venv is deleted
 # only after the replacement passes its import probe, so a broken migration
 # always keeps a fallback.

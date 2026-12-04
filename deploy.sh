@@ -923,6 +923,21 @@ registry_command_resolves() {
     fi
 }
 
+# Resolve a bare command name the way this shell would, so models.toml can
+# store an absolute path. `uv` is the registry default written by model
+# discovery, and the service starts without a login shell.
+resolve_registry_command() {
+    local command="$1" resolved
+    [[ -n "$command" ]] || return 1
+    if [[ "$command" == /* ]]; then
+        printf '%s\n' "$command"
+        return 0
+    fi
+    resolved="$(command -v "$command" 2>/dev/null)" || return 1
+    [[ -n "$resolved" ]] || return 1
+    printf '%s\n' "$resolved"
+}
+
 registry_project_ready() {
     local project="$1"
     [[ -n "$project" && -r "$project/pyproject.toml" ]]
@@ -961,17 +976,36 @@ configure_vllm_defaults() {
     # canonical runtime does work. A custom value that resolves here is left
     # exactly as the user set it.
     local command_value="" project_value=""
-    local need_command=false need_project=false
+    local need_command=false need_project=false command_normalized=false
 
     if [[ -n "$current_command" ]]; then
-        local expanded_command
+        local expanded_command resolved_command
+        command_value="$current_command"
         expanded_command="$(expand_registry_value "$current_command")"
         if [[ "$expanded_command" != "$current_command" ]]; then
             command_value="$expanded_command"
             need_command=true
         fi
-        if ! registry_command_resolves "$expanded_command" \
-            && registry_command_resolves "$UV_BIN"; then
+        if registry_command_resolves "$command_value"; then
+            # Pin a bare name (`uv` is the discover-models default) to an
+            # absolute path. The unit starts without a login shell, and
+            # validate_runtime_access runs `test -x` on the stored value,
+            # which does no PATH lookup — so a bare name is fragile even when
+            # it happens to resolve today. Prefer the uv deploy manages (the
+            # one that built this runtime, installed for the service user)
+            # over whatever happens to be first on the deploy user's PATH.
+            if [[ "$command_value" != /* && "$(basename "$UV_BIN")" == "$command_value" ]] \
+                && registry_command_resolves "$UV_BIN"; then
+                resolved_command="$UV_BIN"
+            else
+                resolved_command="$(resolve_registry_command "$command_value")" || resolved_command=""
+            fi
+            if [[ -n "$resolved_command" && "$resolved_command" != "$command_value" ]]; then
+                command_value="$resolved_command"
+                need_command=true
+                command_normalized=true
+            fi
+        elif registry_command_resolves "$UV_BIN"; then
             command_value="$UV_BIN"
             need_command=true
         fi
@@ -1004,7 +1038,11 @@ configure_vllm_defaults() {
 
     if [[ "$need_command" == "true" && -n "$current_command" \
         && "$command_value" != "$current_command" ]]; then
-        echo "==> models.toml vllm_command does not run here ('$current_command'); using '$command_value'."
+        if [[ "$command_normalized" == "true" ]]; then
+            echo "==> models.toml vllm_command '$current_command' is a bare name; pinning it to '$command_value'."
+        else
+            echo "==> models.toml vllm_command does not run here ('$current_command'); using '$command_value'."
+        fi
     fi
     if [[ "$need_project" == "true" && -n "$current_project" \
         && "$project_value" != "$current_project" ]]; then
@@ -1130,7 +1168,7 @@ deploy_user_can_write() {
 
 validate_runtime_access() {
     echo "==> Validating runtime access as $SERVICE_USER..."
-    local failed=0 effective_vllm_command effective_vllm_project configured_log_dir sudo_members sudo_user
+    local failed=0 effective_vllm_command effective_vllm_project configured_log_dir sudo_members sudo_user resolved_vllm_command
     sudo -u "$SERVICE_USER" test -r "$CONFIG_FILE" || {
         echo "ERROR: $SERVICE_USER cannot read $CONFIG_FILE" >&2
         failed=1
@@ -1152,6 +1190,12 @@ validate_runtime_access() {
     if registry_requires_vllm "$MODELS_FILE"; then
         effective_vllm_command="$(registry_vllm_command "$MODELS_FILE")"
         effective_vllm_project="$(registry_vllm_project "$MODELS_FILE")"
+        # `test -x` does no PATH lookup, so resolve a bare name first —
+        # otherwise a working `vllm_command = "uv"` in a hand-edited registry
+        # is reported as "cannot execute uv".
+        if resolved_vllm_command="$(resolve_registry_command "$effective_vllm_command")"; then
+            effective_vllm_command="$resolved_vllm_command"
+        fi
         sudo -u "$SERVICE_USER" test -x "$effective_vllm_command" || {
             echo "ERROR: $SERVICE_USER cannot execute $effective_vllm_command" >&2
             failed=1
@@ -1773,6 +1817,11 @@ if [[ "$SKIP_VLLM" != "true" ]]; then
         VLLM_DEPLOY_STATUS="installed; $VLLM_RELEASE_CHANNEL"
     fi
     rm -f "$VLLM_DEPLOY_LOG"
+    # Retire the old in-tree venv before the registry is repaired: a stale
+    # vllm_project must look stale by the time configure_vllm_defaults probes
+    # it, otherwise it is still "usable" and deploy then deletes its venv out
+    # from under the registry it just validated.
+    retire_legacy_vllm_runtime "$VLLM_PROJECT_DIR"
 else
     echo "==> Skipping vLLM setup (--skip-vllm)."
     VLLM_DEPLOY_STATUS="skipped; $VLLM_RELEASE_CHANNEL"
@@ -1806,12 +1855,6 @@ if registry_requires_vllm "$MODELS_FILE" && ! registry_vllm_ready "$MODELS_FILE"
     fi
     echo "       Re-run ./deploy.sh without --skip-vllm (or with --reinstall-vllm)." >&2
     exit 1
-fi
-
-# The replacement runtime is set up and the registry resolves against it, so
-# any superseded in-tree venv can go. --skip-vllm keeps everything untouched.
-if [[ "$SKIP_VLLM" != "true" ]]; then
-    retire_legacy_vllm_runtime "$VLLM_PROJECT_DIR"
 fi
 
 write_systemd_unit

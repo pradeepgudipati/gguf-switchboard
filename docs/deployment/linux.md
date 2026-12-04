@@ -63,8 +63,9 @@ passes its import probe, the superseded in-tree venv
 (`/opt/gguf-switchboard/vllm-runtime/.venv`) is deleted, mirroring the
 llama.cpp "replace, verify, then remove the old tree" behavior. A registry
 whose `vllm_project` no longer runs — deleted venv, old install path, literal
-`~/…` that the service cannot expand — is repointed at `/opt/vllm`; a working
-custom project is left alone.
+`~/…` that the service cannot expand — is repointed at `/opt/vllm`, and a bare
+`vllm_command = "uv"` written by model discovery is pinned to the absolute uv
+path deploy installs; a working custom project or command is left alone.
 
 ### Environment variable overrides
 

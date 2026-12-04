@@ -56,9 +56,15 @@ older project path (for example `/opt/gguf-switchboard/vllm-runtime`, or a
 old tree keeps its `pyproject.toml` after the venv is gone, so the path looks
 valid but the import probe fails.
 
+**Related:** `ERROR: ggs cannot execute uv` means `vllm_command` is the bare
+name `uv` that model discovery writes. The service unit starts without a login
+shell and the access check uses `test -x` (no PATH lookup), so a bare name is
+fragile even when it resolves in your interactive shell.
+
 **Solutions:**
 
-1. Re-run `./deploy.sh`. A registered project that fails its import probe is
+1. Re-run `./deploy.sh`. A bare `vllm_command` is pinned to the absolute uv
+   path deploy manages, a registered project that fails its import probe is
    repointed at `/opt/vllm` automatically, and the superseded in-tree venv is
    deleted once the new runtime verifies. Working custom paths are preserved.
 2. Inspect the exact values deploy used — the failure message prints
