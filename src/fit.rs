@@ -68,7 +68,7 @@ impl FitConfig {
 }
 
 fn default_fit_enabled() -> bool {
-    false
+    true
 }
 fn default_vram_reserve_mb() -> u32 {
     2048
@@ -193,6 +193,12 @@ pub struct ModelSummary {
     /// pressure fallback reduces context for other models (`RegistryEntry.ctx`).
     /// `None` means no per-model floor beyond the existing global minimum.
     pub context_floor: Option<u32>,
+    /// Switchboard added MTP flags for this model.
+    pub mtp: bool,
+    /// Context is switchboard's to size (not pinned by the operator).
+    pub context_auto: bool,
+    /// f16 KV-cache bytes per context token, when the GGUF shape is known.
+    pub kv_bytes_per_token: Option<u64>,
 }
 
 impl ModelSummary {
@@ -227,7 +233,18 @@ impl ModelSummary {
             pinned_ngl,
             kind: None,
             context_floor: None,
+            mtp: false,
+            context_auto: false,
+            kv_bytes_per_token: None,
         }
+    }
+
+    /// Set the inputs for memory-based context sizing.
+    pub fn with_sizing(mut self, mtp: bool, context_auto: bool, kv: Option<u64>) -> Self {
+        self.mtp = mtp;
+        self.context_auto = context_auto;
+        self.kv_bytes_per_token = kv;
+        self
     }
 
     /// Set the model kind for kind-specific optimizations.
@@ -260,6 +277,12 @@ pub struct FitPlan {
     pub batch_size: Option<u32>,
     /// Micro-batch size for embedding models (`-ub`). None for non-embedding models.
     pub ubatch_size: Option<u32>,
+    /// Run with MTP self-speculation.
+    #[serde(default)]
+    pub mtp: bool,
+    /// 0 = planned launch, 1-3 = reduction level (non-pooling models).
+    #[serde(default)]
+    pub level: u8,
 }
 
 impl fmt::Display for FitPlan {
@@ -340,6 +363,16 @@ impl FitPlanner {
         self.current >= self.plans.len()
     }
 
+    /// Turn MTP off on the current and later plans (llama-server rejected it).
+    /// Returns false when it was already off.
+    pub fn drop_mtp(&mut self) -> bool {
+        let was_on = self.current_plan().mtp;
+        for plan in self.plans.iter_mut().skip(self.current) {
+            plan.mtp = false;
+        }
+        was_on
+    }
+
     /// The total number of pre-computed plans.
     pub fn total_plans(&self) -> usize {
         self.plans.len()
@@ -416,6 +449,163 @@ impl FitPlanner {
 
         args
     }
+}
+
+/// Remove the MTP flags switchboard added. Only call for models whose flags
+/// were added by switchboard; operator-supplied speculation flags stay.
+pub fn strip_mtp_args(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--spec-type" || arg == "--spec-draft-n-max" {
+            iter.next();
+        } else {
+            out.push(arg.clone());
+        }
+    }
+    out
+}
+
+/// Memory held back for the MTP draft context and its buffers.
+const MTP_RESERVE_MB: u64 = 1536;
+const CONTEXT_STEP: u64 = 4096;
+
+fn total_reserve_mb(hw: &HardwareSummary, config: &FitConfig) -> u32 {
+    config.vram_reserve_mb * hw.gpus.len().max(1) as u32
+}
+
+fn minimum_context(model: &ModelSummary, config: &FitConfig) -> u32 {
+    config
+        .context_minimum()
+        .max(4096)
+        .max(model.context_floor.unwrap_or(0))
+}
+
+/// GPU layers that fit in `usable` MB (999 = all).
+fn layers_that_fit(model: &ModelSummary, usable: u64) -> u32 {
+    match model.block_count {
+        Some(layers) if model.file_size_mb > usable => {
+            let n = u64::from(layers).saturating_mul(usable) / model.file_size_mb.max(1);
+            u32::try_from(n).unwrap_or(layers).min(layers)
+        }
+        _ => 999,
+    }
+}
+
+/// The planned launch for a non-pooling model: `(context, ngl, mtp)`.
+fn planned_load(
+    hw: &HardwareSummary,
+    model: &ModelSummary,
+    config: &FitConfig,
+) -> (u32, u32, bool) {
+    let usable = hw.usable_vram_mb(total_reserve_mb(hw, config));
+    let weights_fit = model.file_size_mb <= usable;
+    // MTP never costs GPU layers: drop it before offloading more to CPU.
+    let mtp = model.mtp && model.file_size_mb + MTP_RESERVE_MB <= usable;
+    let ngl = if model.ngl_pinned {
+        model.pinned_ngl.unwrap_or(999)
+    } else {
+        layers_that_fit(model, usable)
+    };
+
+    let floor = minimum_context(model, config);
+    let context = match model.kv_bytes_per_token.filter(|&b| b > 0) {
+        Some(bytes) if model.context_auto && weights_fit => {
+            let reserve = if mtp { MTP_RESERVE_MB } else { 0 };
+            let headroom = usable.saturating_sub(model.file_size_mb + reserve);
+            let tokens = headroom.saturating_mul(1024 * 1024) / bytes;
+            let tokens = tokens / CONTEXT_STEP * CONTEXT_STEP;
+            let cap = model.max_context_from_gguf.unwrap_or(u32::MAX);
+            u32::try_from(tokens)
+                .unwrap_or(u32::MAX)
+                .min(cap)
+                .max(floor)
+        }
+        _ => model
+            .requested_context
+            .max(model.context_floor.unwrap_or(0)),
+    };
+    (context, ngl, mtp)
+}
+
+/// VRAM a plan needs, when the KV shape is known.
+fn estimated_need_mb(model: &ModelSummary, context: u32, q8: bool, mtp: bool) -> Option<u64> {
+    let bytes = model.kv_bytes_per_token?;
+    let kv = u64::from(context).saturating_mul(bytes) / (1024 * 1024);
+    let kv = if q8 { kv * 17 / 32 } else { kv };
+    Some(model.file_size_mb + kv + if mtp { MTP_RESERVE_MB } else { 0 })
+}
+
+/// Planned launch plus three reduction levels for non-pooling models.
+fn build_level_ladder(
+    hardware: &HardwareSummary,
+    model: &ModelSummary,
+    config: &FitConfig,
+) -> Vec<FitPlan> {
+    let (planned, ngl, mtp) = planned_load(hardware, model, config);
+    let floor = minimum_context(model, config);
+    let usable = hardware.usable_vram_mb(total_reserve_mb(hardware, config));
+    let (split_mode, tensor_split) = compute_gpu_split(hardware, config, ngl);
+
+    // Level 3 also moves layers to CPU, but only when the weights do not fit.
+    let last_ngl = if model.file_size_mb > usable && model.block_count.is_some() {
+        let layers = model.block_count.unwrap_or(1).max(1);
+        let fits = layers_that_fit(model, usable);
+        (ngl.min(layers).min(fits) * 3 / 4).max(1)
+    } else {
+        ngl
+    };
+
+    let scaled = |num: u32, den: u32| {
+        u32::try_from(u64::from(planned) * u64::from(num) / u64::from(den))
+            .unwrap_or(planned)
+            .max(floor.min(planned))
+    };
+    let q8 = Some("q8_0".to_string());
+    let levels: [(u32, u32, Option<String>, bool, &str); 4] = [
+        (planned, ngl, None, mtp, "planned"),
+        (scaled(3, 4), ngl, None, mtp, "context 75%"),
+        (scaled(1, 2), ngl, q8.clone(), mtp, "context 50%, q8_0 KV"),
+        (
+            floor.min(planned),
+            last_ngl,
+            q8,
+            false,
+            "minimum context, q8_0 KV, no MTP",
+        ),
+    ];
+
+    let mut plans = Vec::with_capacity(4);
+    for (level, (context_size, ngl, kv, mtp, what)) in levels.into_iter().enumerate() {
+        let level = level as u8;
+        // Skip a level that cannot possibly fit; the last one is always tried.
+        let too_big = !model.ngl_pinned
+            && ngl >= model.block_count.unwrap_or(u32::MAX).min(999)
+            && estimated_need_mb(model, context_size, kv.is_some(), mtp)
+                .is_some_and(|need| need > hardware.free_vram_mb);
+        if level < 3 && too_big {
+            debug!(
+                level,
+                context_size, "FitPlanner: skipping level that cannot fit"
+            );
+            continue;
+        }
+        plans.push(FitPlan {
+            context_size,
+            ngl,
+            split_mode: split_mode.clone(),
+            tensor_split: tensor_split.clone(),
+            cache_type_k: kv.clone(),
+            cache_type_v: kv,
+            reason: format!("level {level}: {what}"),
+            attempt: plans.len() as u32 + 1,
+            batch_size: None,
+            ubatch_size: None,
+            mtp,
+            level,
+        });
+    }
+    plans
 }
 
 /// Set or append a `--flag value` pair in args.
@@ -761,6 +951,9 @@ fn build_fallback_ladder(
     model: &ModelSummary,
     config: &FitConfig,
 ) -> Vec<FitPlan> {
+    if !is_embedding(model) {
+        return build_level_ladder(hardware, model, config);
+    }
     let max_attempts = config.max_attempts.max(1) as usize;
     let embedding_headroom = is_embedding(model).then(|| {
         hardware
@@ -915,6 +1108,8 @@ fn build_fallback_ladder(
                 attempt,
                 batch_size,
                 ubatch_size,
+                mtp: false,
+                level: 0,
             });
         }
     }
@@ -932,6 +1127,8 @@ fn build_fallback_ladder(
             attempt: 1,
             batch_size: default_batch,
             ubatch_size: default_ubatch,
+            mtp: false,
+            level: 0,
         });
     }
 
@@ -1186,6 +1383,9 @@ mod tests {
             pinned_ngl: None,
             kind: Some("chat".to_string()),
             context_floor: None,
+            mtp: false,
+            context_auto: false,
+            kv_bytes_per_token: None,
         }
     }
 
@@ -1202,6 +1402,9 @@ mod tests {
             pinned_ngl: None,
             kind: Some("chat".to_string()),
             context_floor: None,
+            mtp: false,
+            context_auto: false,
+            kv_bytes_per_token: None,
         }
     }
 
@@ -1218,7 +1421,113 @@ mod tests {
             pinned_ngl: None,
             kind: Some("embedding".to_string()),
             context_floor: None,
+            mtp: false,
+            context_auto: false,
+            kv_bytes_per_token: None,
         }
+    }
+
+    fn hw(gpus: usize, per_gpu: u64) -> HardwareSummary {
+        HardwareSummary {
+            gpus: (0..gpus)
+                .map(|_| fake_gpu("NVIDIA GeForce RTX", per_gpu, per_gpu))
+                .collect(),
+            total_vram_mb: per_gpu * gpus as u64,
+            free_vram_mb: per_gpu * gpus as u64,
+            system_ram_mb: 128_000,
+            hardware_fingerprint: format!("{gpus}x{per_gpu}"),
+        }
+    }
+
+    fn sized(file_mb: u64) -> ModelSummary {
+        ModelSummary {
+            file_size_mb: file_mb,
+            block_count: Some(65),
+            max_context_from_gguf: Some(262_144),
+            requested_context: 32768,
+            ..small_model()
+        }
+        .with_sizing(true, true, Some(262_144))
+    }
+
+    #[test]
+    fn planned_load_sizes_context_from_vram() {
+        let cfg = FitConfig::default();
+        let dual = hw(2, 24564);
+        assert_eq!(
+            planned_load(&dual, &sized(22_000), &cfg),
+            (81920, 999, true)
+        );
+        let card = hw(1, 12288);
+        assert_eq!(planned_load(&card, &sized(8000), &cfg), (4096, 999, true));
+        assert!(
+            !planned_load(&card, &sized(9000), &cfg).2,
+            "MTP must not fit"
+        );
+        let (_, ngl, mtp) = planned_load(&card, &sized(22_000), &cfg);
+        assert!(ngl < 65 && !mtp);
+        let mut no_kv = sized(22_000);
+        no_kv.kv_bytes_per_token = None;
+        assert_eq!(planned_load(&dual, &no_kv, &cfg).0, 32768);
+        let mut pinned = sized(22_000);
+        pinned.context_auto = false;
+        pinned.requested_context = 49152;
+        assert_eq!(planned_load(&dual, &pinned, &cfg).0, 49152);
+        let single = FitPlanner::new(card, sized(8000), cfg);
+        assert!(single.current_plan().split_mode.is_none());
+    }
+
+    #[test]
+    fn ladder_has_planned_plus_three_levels() {
+        let planner = FitPlanner::new(hw(2, 24564), sized(22_000), FitConfig::default());
+        let plans = planner.all_plans();
+        let of = |f: fn(&FitPlan) -> u32| plans.iter().map(f).collect::<Vec<_>>();
+        assert_eq!(of(|p| u32::from(p.level)), [0, 1, 2, 3]);
+        assert_eq!(of(|p| p.context_size), [81920, 61440, 40960, 4096]);
+        assert_eq!(of(|p| u32::from(p.cache_type_k.is_some())), [0, 0, 1, 1]);
+        assert_eq!(of(|p| u32::from(p.mtp)), [1, 1, 1, 0]);
+        assert_eq!(plans[3].ngl, 999, "weights fit: stay on the GPU");
+    }
+
+    #[test]
+    fn ctx_floor_is_never_crossed() {
+        let model = sized(22_000).with_context_floor(Some(32768));
+        let planner = FitPlanner::new(hw(2, 24564), model, FitConfig::default());
+        assert!(planner.all_plans().iter().all(|p| p.context_size >= 32768));
+    }
+
+    #[test]
+    fn level3_reduces_gpu_layers_when_weights_do_not_fit() {
+        let mut model = sized(22_000);
+        model.ngl_pinned = true;
+        model.pinned_ngl = Some(999);
+        let mut planner = FitPlanner::new(hw(1, 12288), model, FitConfig::default());
+        assert_eq!(
+            planner.current_plan().ngl,
+            999,
+            "pinned value is tried first"
+        );
+        assert!(planner.all_plans().last().unwrap().ngl < 65);
+        while planner.advance("OOM").is_some() {}
+        assert!(planner.is_exhausted());
+    }
+
+    #[test]
+    fn removing_mtp_strips_only_switchboard_flags() {
+        let args: Vec<String> = "--spec-type draft-mtp --spec-draft-n-max 3 --parallel 1"
+            .split(' ')
+            .map(String::from)
+            .collect();
+        assert_eq!(strip_mtp_args(&args), ["--parallel", "1"]);
+        let mut planner = FitPlanner::new(hw(2, 24564), sized(22_000), FitConfig::default());
+        assert!(planner.drop_mtp());
+        assert!(!planner.drop_mtp());
+        assert!(planner.all_plans().iter().all(|p| !p.mtp));
+    }
+
+    #[test]
+    fn fit_is_enabled_by_default() {
+        assert!(FitConfig::default().enabled);
     }
 
     #[test]
@@ -1285,46 +1594,6 @@ mod tests {
     }
 
     #[test]
-    fn pinned_ngl_still_steps_down_on_oom_when_weights_do_not_fit() {
-        // A pinned ngl is a starting hint, not a floor: a large model that OOMs
-        // at full offload must still get reduced-offload fallback rungs.
-        let hw = single_gpu_hardware();
-        let mut model = large_model();
-        model.ngl_pinned = true;
-        model.pinned_ngl = Some(999);
-        let config = FitConfig {
-            max_attempts: 5,
-            ..FitConfig::default()
-        };
-        let planner = FitPlanner::new(hw, model, config);
-
-        let plans = planner.all_plans();
-        assert_eq!(plans[0].ngl, 999, "attempt 1 keeps the pinned value");
-        let min_ngl = plans.iter().map(|p| p.ngl).min().unwrap();
-        assert!(
-            min_ngl < 80,
-            "expected a rung with ngl below the 80-layer count, got min {min_ngl}"
-        );
-    }
-
-    #[test]
-    fn advance_exhausts_plans() {
-        let hw = single_gpu_hardware();
-        let model = large_model();
-        let config = FitConfig {
-            max_attempts: 3,
-            ..FitConfig::default()
-        };
-        let mut planner = FitPlanner::new(hw, model, config);
-        assert_eq!(planner.total_plans(), 3);
-
-        assert!(planner.advance("OOM").is_some());
-        assert!(planner.advance("OOM").is_some());
-        assert!(planner.advance("OOM").is_none());
-        assert!(planner.is_exhausted());
-    }
-
-    #[test]
     fn context_clamped_to_minimum() {
         let hw = single_gpu_hardware();
         let model = ModelSummary {
@@ -1366,6 +1635,8 @@ mod tests {
             attempt: 2,
             batch_size: None,
             ubatch_size: None,
+            mtp: false,
+            level: 0,
         };
         let args = FitPlanner::apply_plan_to_args(&base, &plan);
         let args_str = args.join(" ");
@@ -1601,6 +1872,8 @@ mod tests {
             attempt: 1,
             batch_size: Some(2048),
             ubatch_size: Some(2048),
+            mtp: false,
+            level: 0,
         };
         let args = FitPlanner::apply_plan_to_args(&base, &plan);
         let args_str = args.join(" ");
@@ -1627,6 +1900,8 @@ mod tests {
             attempt: 1,
             batch_size: None,
             ubatch_size: None,
+            mtp: false,
+            level: 0,
         };
         let args = FitPlanner::apply_plan_to_args(&base, &plan);
         let args_str = args.join(" ");

@@ -1546,84 +1546,6 @@ impl ModelsRegistry {
         Ok(())
     }
 
-    /// Persist effective fit parameters for a model back to `models.toml`.
-    ///
-    /// Updates the matching registry entry's `context_size`, `ngl`, and
-    /// `extra_args` (for `--split-mode`, `--tensor-split`, `--cache-type-k/v`, `-b`, `-ub`)
-    /// so the next startup uses the known-good profile immediately without
-    /// re-running the fallback ladder.
-    pub fn persist_fit_params(
-        models_file: &str,
-        alias: &str,
-        context_size: u32,
-        ngl: u32,
-        extra_args: &[String],
-    ) -> Result<(), RuntimeError> {
-        let mut registry = Self::load(models_file)?;
-        let Some(entry) = registry.models.iter_mut().find(|e| e.alias == alias) else {
-            tracing::debug!(
-                alias,
-                "persist_fit_params: alias not found in registry; skipping"
-            );
-            return Ok(());
-        };
-        entry.context_size = Some(context_size);
-        entry.ngl = Some(ngl);
-        // Merge fit-related extra_args (--split-mode, --tensor-split, --cache-type-k/v)
-        // while preserving other existing extra_args (e.g. --jinja, --chat-template).
-        // Strip flag + value pairs: the old retain() removed only the flag token
-        // and left orphaned values (e.g. "2048") as positional args, which
-        // llama-server rejects with "error: invalid argument".
-        strip_fit_flag_pairs(&mut entry.extra_args);
-        // Append new fit args in pairs.
-        let mut i = 0;
-        while i + 1 < extra_args.len() {
-            entry.extra_args.push(extra_args[i].clone());
-            entry.extra_args.push(extra_args[i + 1].clone());
-            i += 2;
-        }
-        registry.write(models_file)?;
-        tracing::info!(
-            alias,
-            context_size,
-            ngl,
-            "Persisted fit parameters to models registry"
-        );
-        Ok(())
-    }
-
-    /// Persist an OOM-reduced `ngl` (and optionally `context_size`) back to
-    /// `models.toml` without touching any other fields. Used by the legacy load
-    /// path after a fallback retry succeeds so the next start skips the ladder.
-    /// No-op when the alias is not in the registry.
-    pub fn persist_effective_ngl(
-        models_file: &str,
-        alias: &str,
-        ngl: Option<u32>,
-        context_size: Option<u32>,
-    ) -> Result<(), RuntimeError> {
-        let Some(ngl) = ngl else {
-            return Ok(());
-        };
-        let mut registry = Self::load(models_file)?;
-        let Some(entry) = registry.models.iter_mut().find(|e| e.alias == alias) else {
-            tracing::debug!(alias, "persist_effective_ngl: alias not found; skipping");
-            return Ok(());
-        };
-        entry.ngl = Some(ngl);
-        if let Some(ctx) = context_size {
-            entry.context_size = Some(ctx);
-        }
-        registry.write(models_file)?;
-        tracing::info!(
-            alias,
-            ngl,
-            ?context_size,
-            "Persisted reduced ngl to models registry"
-        );
-        Ok(())
-    }
-
     /// Scan configured model directories for `.gguf` files and build a registry with generated aliases.
     #[allow(dead_code)] // thin wrapper; used by tests and as the no-merge discover entry point
     pub fn discover(dirs: &str) -> Result<Self, RuntimeError> {
@@ -2450,9 +2372,9 @@ fn extra_args_pin_ngl(extra_args: &[String]) -> bool {
         .any(|arg| matches!(arg.as_str(), "-ngl" | "--n-gpu-layers" | "--gpu-layers"))
 }
 
-/// Fit-managed flags persisted via `persist_fit_params` (`--split-mode`,
+/// Fit-managed flags that older releases persisted into `extra_args` (`--split-mode`,
 /// `--tensor-split`, `--cache-type-k/v`, `-b`, `-ub`). Listed once so both the
-/// registry merge and the expand-time dedup agree on which flags take values.
+/// expand-time dedup knows which flags take values.
 fn fit_flag_names() -> &'static [&'static str] {
     &[
         "--split-mode",
@@ -2462,14 +2384,6 @@ fn fit_flag_names() -> &'static [&'static str] {
         "-b",
         "-ub",
     ]
-}
-
-/// Remove fit-managed flag/value pairs from `extra_args`, preserving unrelated
-/// entries (e.g. `--jinja`, `--chat-template`). Each fit flag consumes the
-/// following token as its value; both are dropped. A trailing flag with no
-/// value is dropped on its own.
-fn strip_fit_flag_pairs(extra_args: &mut Vec<String>) {
-    strip_fit_flag_pairs_from_slice(extra_args);
 }
 
 fn strip_fit_flag_pairs_from_slice(extra_args: &mut Vec<String>) {
@@ -3769,78 +3683,6 @@ mod tests {
         assert_eq!(classify_model_kind("encode-aromi-1b"), "chat");
         // … but an explicit coder alias still wins over the filename.
         assert_eq!(infer_kind("my-coder", "plain-model.gguf"), "coder");
-    }
-
-    #[test]
-    fn persist_fit_params_strips_flag_values_without_orphans() {
-        // Regression: the old retain() removed only the flag token ("-b") and
-        // left the value ("2048") as a bare positional arg, which llama-server
-        // rejects with "error: invalid argument: 2048".
-        let dir = std::env::temp_dir().join("gguf-switchboard-persist-fit-test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("models.toml");
-        let registry = ModelsRegistry {
-            version: 1,
-            defaults: RegistryDefaults {
-                models_dir: dir.to_string_lossy().into_owned(),
-                ..RegistryDefaults::default()
-            },
-            auto_discover: false,
-            models: vec![RegistryEntry {
-                alias: "embed-test".to_string(),
-                file: "embed.gguf".to_string(),
-                extra_args: vec![
-                    "--jinja".to_string(),
-                    "-b".to_string(),
-                    "2048".to_string(),
-                    "-ub".to_string(),
-                    "1024".to_string(),
-                ],
-                ..Default::default()
-            }],
-        };
-        registry.write(path.to_str().unwrap()).unwrap();
-
-        ModelsRegistry::persist_fit_params(
-            path.to_str().unwrap(),
-            "embed-test",
-            8192,
-            999,
-            &[
-                "-b".to_string(),
-                "512".to_string(),
-                "-ub".to_string(),
-                "256".to_string(),
-            ],
-        )
-        .unwrap();
-
-        let reloaded = ModelsRegistry::load(path.to_str().unwrap()).unwrap();
-        let entry = reloaded
-            .models
-            .iter()
-            .find(|e| e.alias == "embed-test")
-            .unwrap();
-        assert_eq!(
-            entry.extra_args,
-            vec![
-                "--jinja".to_string(),
-                "-b".to_string(),
-                "512".to_string(),
-                "-ub".to_string(),
-                "256".to_string(),
-            ],
-            "stale -b/-ub values must be replaced, not orphaned"
-        );
-        // No bare numeric positional should survive.
-        assert!(
-            !entry.extra_args.iter().any(|a| a == "2048" || a == "1024"),
-            "orphaned values: {:?}",
-            entry.extra_args
-        );
-
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

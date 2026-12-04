@@ -43,6 +43,19 @@ impl LoadFailureKind {
     }
 }
 
+/// True when llama-server refused the MTP flags (old build or unreadable head),
+/// as opposed to running out of memory.
+pub fn is_mtp_rejection(message: &str, stderr: &str) -> bool {
+    let haystack = format!("{message}\n{stderr}").to_lowercase();
+    if matches_oom(&haystack) {
+        return false;
+    }
+    haystack.lines().any(|line| {
+        (line.contains("error") || line.contains("failed") || line.contains("unknown"))
+            && (line.contains("mtp") || line.contains("--spec-"))
+    })
+}
+
 /// Classify a load failure from the error message and captured stderr.
 pub fn classify_load_failure(message: &str, stderr: &str) -> LoadFailureKind {
     let haystack = format!("{message}\n{stderr}").to_lowercase();
@@ -203,5 +216,26 @@ mod tests {
             classify_load_failure("some random failure", "bad flag"),
             LoadFailureKind::Unknown
         );
+    }
+}
+
+#[cfg(test)]
+mod mtp_rejection_tests {
+    use super::is_mtp_rejection;
+
+    #[test]
+    fn mtp_rejection_detected_but_not_for_oom() {
+        assert!(is_mtp_rejection(
+            "exit",
+            "error: invalid argument: --spec-type"
+        ));
+        assert!(!is_mtp_rejection(
+            "exit",
+            "error: cudaMalloc failed: out of memory (mtp draft)"
+        ));
+        assert!(!is_mtp_rejection(
+            "exit",
+            "common_speculative_init_result: creating MTP draft context"
+        ));
     }
 }

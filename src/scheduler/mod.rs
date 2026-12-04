@@ -1147,15 +1147,22 @@ impl SchedulerInner {
             return self.load_vllm_model_with_fit(model_id).await;
         }
 
-        // Pooling models use the balanced VRAM planner by default. Other model
-        // kinds retain the opt-in global fit behavior.
+        // Pooling models use the balanced VRAM planner; other registry models use
+        // the level ladder unless `[fit] enabled = false`.
         let embedding_fit = self.config.embedding_fit.enabled
             && self
                 .models
                 .read()
                 .get(model_id)
                 .is_some_and(|cfg| is_pooling_kind(&cfg.kind));
-        if self.config.fit.enabled || embedding_fit {
+        // Memory planning rewrites `-c`/`-ngl`, so it applies only to registry
+        // models (they have GGUF metadata). Hand-written inline commands run as is.
+        let registry_model = self
+            .models
+            .read()
+            .get(model_id)
+            .is_some_and(|cfg| cfg.model_fingerprint.is_some());
+        if (self.config.fit.enabled && registry_model) || embedding_fit {
             return self.load_model_with_fit_planner(model_id).await;
         }
 
@@ -1168,22 +1175,15 @@ impl SchedulerInner {
             plan_started.elapsed().as_secs_f64(),
         );
 
-        // Model layer count (for ngl reduction) plus the pre-fallback profile, so a
-        // profile that only loads after reduction can be persisted to the registry.
-        let (block_count, orig_ctx, orig_ngl) = {
-            let args = self.effective_args(model_id).await?;
-            let block_count = self
-                .models
-                .read()
-                .get(model_id)
-                .and_then(|cfg| cfg.block_count);
-            (
-                block_count,
-                get_context_size(&args),
-                crate::ngl::get_ngl(&args),
-            )
-        };
+        // Model layer count, for ngl reduction.
+        let block_count = self
+            .models
+            .read()
+            .get(model_id)
+            .and_then(|cfg| cfg.block_count);
         let mut oom_attempts = 0u32;
+        let mut mtp_dropped = false;
+        let model_mtp = self.models.read().get(model_id).is_some_and(|cfg| cfg.mtp);
         const MAX_OOM_ATTEMPTS: u32 = 12;
 
         loop {
@@ -1200,6 +1200,15 @@ impl SchedulerInner {
                 let message = e.to_string();
                 warn!(model = %model_id, error = %message, "Model load failed");
                 let _ = backend.unload().await;
+
+                if model_mtp
+                    && !mtp_dropped
+                    && crate::load_failure::is_mtp_rejection(&message, &stderr)
+                {
+                    mtp_dropped = true;
+                    self.drop_mtp_args(model_id).await?;
+                    continue;
+                }
 
                 if oom_attempts < MAX_OOM_ATTEMPTS
                     && self
@@ -1260,16 +1269,22 @@ impl SchedulerInner {
                         elapsed_ms = elapsed.as_millis(),
                         "Model loaded and healthy"
                     );
-                    if oom_attempts > 0 {
-                        self.persist_reduced_profile(model_id, orig_ctx, orig_ngl)
-                            .await;
-                    }
                     return Ok(backend);
                 }
                 Err(e) => {
                     let stderr = backend.take_startup_stderr().await;
                     let message = e.to_string();
                     warn!(model = %model_id, error = %message, "Model health check failed");
+
+                    if model_mtp
+                        && !mtp_dropped
+                        && crate::load_failure::is_mtp_rejection(&message, &stderr)
+                    {
+                        mtp_dropped = true;
+                        let _ = backend.unload().await;
+                        self.drop_mtp_args(model_id).await?;
+                        continue;
+                    }
 
                     if oom_attempts < MAX_OOM_ATTEMPTS
                         && self
@@ -1358,7 +1373,17 @@ impl SchedulerInner {
             crate::ngl::get_ngl(&base_args),
         )
         .with_kind(&model_cfg.kind)
-        .with_context_floor(model_cfg.ctx_floor);
+        .with_context_floor(model_cfg.ctx_floor)
+        .with_sizing(
+            model_cfg.mtp,
+            model_cfg.context_auto,
+            model_cfg.kv_bytes_per_token,
+        );
+        if !is_pooling_kind(&model_cfg.kind) {
+            // Cache epoch: profiles from the old ladder must not be replayed.
+            model.model_fingerprint =
+                format!("{}:v2:mtp={}", model.model_fingerprint, model_cfg.mtp);
+        }
         if is_pooling_kind(&model_cfg.kind) && self.config.embedding_fit.enabled {
             // The `-vN` suffix is a cache epoch. Bump it whenever the planner's
             // embedding sizing changes so profiles cached under the old rules
@@ -1399,7 +1424,7 @@ impl SchedulerInner {
                 ngl = cached.plan.ngl,
                 "Using cached known-good profile"
             );
-            let fit_args = FitPlanner::apply_plan_to_args(&base_args, &cached.plan);
+            let fit_args = plan_args(&base_args, &cached.plan, model_cfg.mtp);
             self.backends.write().await.remove(model_id);
             self.runtime_args
                 .write()
@@ -1481,7 +1506,10 @@ impl SchedulerInner {
             max_attempts: self.config.fit.max_attempts,
             cache_profiles: self.config.fit.cache_profiles,
         };
+        let free_vram_mb = hardware.free_vram_mb;
+        let weights_mb = model.file_size_mb;
         let mut planner = FitPlanner::new(hardware, model, fit_config);
+        let mut mtp_rejected = false;
 
         loop {
             let plan = planner.current_plan();
@@ -1493,7 +1521,7 @@ impl SchedulerInner {
                 "FitPlanner: attempting load"
             );
 
-            let fit_args = FitPlanner::apply_plan_to_args(&base_args, plan);
+            let fit_args = plan_args(&base_args, plan, model_cfg.mtp);
             self.backends.write().await.remove(model_id);
             self.runtime_args
                 .write()
@@ -1515,6 +1543,12 @@ impl SchedulerInner {
                     "FitPlanner: load failed"
                 );
                 let _ = backend.unload().await;
+
+                if crate::load_failure::is_mtp_rejection(&message, &stderr) && planner.drop_mtp() {
+                    mtp_rejected = true;
+                    warn!(model = %model_id, "llama-server rejected MTP; retrying without it");
+                    continue;
+                }
 
                 if kind.should_reduce_fit()
                     && let Some(next) = planner.advance(&message)
@@ -1540,6 +1574,14 @@ impl SchedulerInner {
                     start.elapsed().as_secs_f64(),
                 );
                 self.backends.write().await.remove(model_id);
+                if kind.should_reduce_fit() {
+                    return Err(RuntimeError::ModelLoadingFailed(fit_failure_message(
+                        model_id,
+                        free_vram_mb,
+                        weights_mb,
+                        &message,
+                    )));
+                }
                 return Err(RuntimeError::ModelLoadingFailed(format!(
                     "Failed to start model '{model_id}' after {attempt} attempt(s): {message}"
                 )));
@@ -1555,10 +1597,27 @@ impl SchedulerInner {
                     );
                     LOADED_MODEL.set(1);
                     BACKEND_HEALTH.set(1);
-                    self.store_runtime_profile(model_id, plan, "auto-fit").await;
+                    let reduced = plan.level > 0;
+                    let source = if reduced {
+                        "auto-fit-reduced"
+                    } else {
+                        "auto-fit"
+                    };
+                    self.store_runtime_profile(model_id, plan, source).await;
+                    if reduced || plan.ngl < planner.model().block_count.unwrap_or(0) {
+                        warn!(
+                            model = %model_id,
+                            plan = %plan,
+                            "Model is running with a reduced or partly-CPU profile"
+                        );
+                    }
 
-                    // Cache successful profile.
-                    if let Some(store) = &mut profile_store {
+                    // Cache only the planned launch, so a reduction caused by
+                    // temporary VRAM pressure is retried at full size next time.
+                    if plan.level == 0
+                        && !mtp_rejected
+                        && let Some(store) = &mut profile_store
+                    {
                         use crate::fit_profile::KnownGoodProfile;
                         store.put(KnownGoodProfile {
                             hardware_fingerprint: planner.hardware().hardware_fingerprint.clone(),
@@ -1567,20 +1626,6 @@ impl SchedulerInner {
                             validated_at: chrono::Utc::now().to_rfc3339(),
                         });
                         let _ = store.flush();
-                    }
-
-                    // Persist effective params to models.toml so next startup uses them directly.
-                    if let Some(ref models_file) = self.config.models_file {
-                        let fit_extra = build_fit_extra_args(plan);
-                        if let Err(e) = crate::config::ModelsRegistry::persist_fit_params(
-                            models_file,
-                            model_id,
-                            plan.context_size,
-                            plan.ngl,
-                            &fit_extra,
-                        ) {
-                            warn!(model = %model_id, error = %e, "Failed to persist fit params to registry");
-                        }
                     }
 
                     info!(
@@ -1603,6 +1648,15 @@ impl SchedulerInner {
                         failure_kind = ?kind,
                         "FitPlanner: health check failed"
                     );
+
+                    let _ = backend.unload().await;
+                    if crate::load_failure::is_mtp_rejection(&message, &stderr)
+                        && planner.drop_mtp()
+                    {
+                        mtp_rejected = true;
+                        warn!(model = %model_id, "llama-server rejected MTP; retrying without it");
+                        continue;
+                    }
 
                     if kind.should_reduce_fit()
                         && let Some(next) = planner.advance(&message)
@@ -1627,6 +1681,14 @@ impl SchedulerInner {
                         start.elapsed().as_secs_f64(),
                     );
                     self.backends.write().await.remove(model_id);
+                    if kind.should_reduce_fit() {
+                        return Err(RuntimeError::ModelLoadingFailed(fit_failure_message(
+                            model_id,
+                            free_vram_mb,
+                            weights_mb,
+                            &message,
+                        )));
+                    }
                     return Err(e);
                 }
             }
@@ -1781,6 +1843,18 @@ impl SchedulerInner {
         }
     }
 
+    /// Retry without MTP after llama-server rejected its flags.
+    async fn drop_mtp_args(&self, model_id: &str) -> Result<(), RuntimeError> {
+        warn!(model = %model_id, "llama-server rejected MTP; retrying without it");
+        let args = crate::fit::strip_mtp_args(&self.effective_args(model_id).await?);
+        self.runtime_args
+            .write()
+            .await
+            .insert(model_id.to_string(), args);
+        self.backends.write().await.remove(model_id);
+        Ok(())
+    }
+
     /// Opt-in: rewrite `-ngl` from free VRAM + GGUF size unless the model pins ngl.
     async fn apply_auto_ngl(&self, model_id: &str) -> Result<(), RuntimeError> {
         if !self.config.auto_ngl {
@@ -1906,44 +1980,6 @@ impl SchedulerInner {
         Ok(Some(next))
     }
 
-    /// Persist a post-OOM reduced context/ngl back to `models.toml` so the next
-    /// start skips the fallback loop. No-op when the registry path is unknown or
-    /// nothing actually changed.
-    async fn persist_reduced_profile(
-        &self,
-        model_id: &str,
-        orig_ctx: Option<u32>,
-        orig_ngl: Option<u32>,
-    ) {
-        let Some(models_file) = self.config.models_file.clone() else {
-            return;
-        };
-        let Ok(args) = self.effective_args(model_id).await else {
-            return;
-        };
-        let final_ctx = get_context_size(&args);
-        let final_ngl = crate::ngl::get_ngl(&args);
-        if final_ctx == orig_ctx && final_ngl == orig_ngl {
-            return;
-        }
-        match crate::config::ModelsRegistry::persist_effective_ngl(
-            &models_file,
-            model_id,
-            final_ngl,
-            final_ctx,
-        ) {
-            Ok(()) => info!(
-                model = %model_id,
-                ctx = ?final_ctx,
-                ngl = ?final_ngl,
-                "Persisted post-OOM fit profile to registry"
-            ),
-            Err(e) => {
-                warn!(model = %model_id, error = %e, "Failed to persist reduced fit profile")
-            }
-        }
-    }
-
     async fn try_reduce_context(
         &self,
         model_id: &str,
@@ -2015,41 +2051,34 @@ fn model_config_with_args(base: &ModelConfig, args: Vec<String>) -> ModelConfig 
     }
 }
 
-/// Extract only the fit-related extra args (`--split-mode`, `--tensor-split`,
-/// `--cache-type-k`, `--cache-type-v`, `-b`, `-ub`) from a [`FitPlan`] as flag/value pairs.
-fn build_fit_extra_args(plan: &crate::fit::FitPlan) -> Vec<String> {
-    let mut args = Vec::new();
-    if let Some(ref mode) = plan.split_mode {
-        args.push("--split-mode".to_string());
-        args.push(mode.clone());
+/// llama-server args for `plan`, dropping switchboard's MTP flags when the plan
+/// runs without MTP.
+fn plan_args(base: &[String], plan: &crate::fit::FitPlan, model_mtp: bool) -> Vec<String> {
+    let args = crate::fit::FitPlanner::apply_plan_to_args(base, plan);
+    if model_mtp && !plan.mtp {
+        crate::fit::strip_mtp_args(&args)
+    } else {
+        args
     }
-    if let Some(ref ts) = plan.tensor_split {
-        args.push("--tensor-split".to_string());
-        args.push(
-            ts.iter()
-                .map(|v| format!("{v:.1}"))
-                .collect::<Vec<_>>()
-                .join(","),
-        );
+}
+
+fn fit_failure_message(model_id: &str, free_mb: u64, weights_mb: u64, last_error: &str) -> String {
+    format!(
+        "Model '{model_id}' does not fit: tried planned and levels 1-3; {free_mb} MB VRAM free, \
+         weights are {weights_mb} MB. Use a smaller quant or model, or lower context_size / ctx. \
+         Last error: {last_error}"
+    )
+}
+
+#[cfg(test)]
+mod fit_failure_tests {
+    #[test]
+    fn exhausted_ladder_reports_what_was_tried() {
+        let msg = super::fit_failure_message("qwen", 11000, 22000, "out of memory");
+        for part in ["qwen", "levels 1-3", "11000 MB", "context_size"] {
+            assert!(msg.contains(part), "{msg}");
+        }
     }
-    if let Some(ref ct) = plan.cache_type_k {
-        args.push("--cache-type-k".to_string());
-        args.push(ct.clone());
-    }
-    if let Some(ref ct) = plan.cache_type_v {
-        args.push("--cache-type-v".to_string());
-        args.push(ct.clone());
-    }
-    // Batch sizes for embedding models
-    if let Some(batch) = plan.batch_size {
-        args.push("-b".to_string());
-        args.push(batch.to_string());
-    }
-    if let Some(ubatch) = plan.ubatch_size {
-        args.push("-ub".to_string());
-        args.push(ubatch.to_string());
-    }
-    args
 }
 
 #[cfg(test)]

@@ -115,6 +115,8 @@ mod tests {
             attempt: 2,
             batch_size: None,
             ubatch_size: None,
+            mtp: false,
+            level: 0,
         }
     }
 
