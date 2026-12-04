@@ -837,6 +837,12 @@ pub async fn cmd_pull(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
         }
     };
 
+    // MTP drafting head: record it so the first load uses `--spec-type draft-mtp`.
+    let pulled_mtp = gguf_meta.has_drafting_head().then_some(true);
+    if pulled_mtp.is_some() {
+        println!("✓ MTP drafting head found (speculative decoding will be enabled)");
+    }
+
     // 6. Hardware fit preflight — compute best-fit params for this machine.
     let default_context = 16384u32;
     let model_path_str = downloaded.to_string_lossy().into_owned();
@@ -1027,6 +1033,7 @@ pub async fn cmd_pull(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
         if existing.extra_args.is_empty() {
             existing.extra_args = fit_extra_args;
         }
+        existing.mtp = existing.mtp.or(pulled_mtp);
         let alias = existing.alias.clone();
         registry.write(&registry_path)?;
         println!(
@@ -1052,6 +1059,7 @@ pub async fn cmd_pull(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
         context_size: fit_context_size,
         ngl: fit_ngl,
         extra_args: fit_extra_args,
+        mtp: pulled_mtp,
         ..Default::default()
     };
     registry.models.push(entry);

@@ -185,6 +185,11 @@ pub struct RegistryEntry {
     /// vLLM `--served-model-name`. Defaults to `alias` when unset.
     #[serde(default)]
     pub served_model_name: Option<String>,
+    /// MTP self-speculation (`--spec-type draft-mtp`). Discover/rescan/pull
+    /// record `Some(true)` when the GGUF has a drafting head; an operator's
+    /// `false` is preserved and disables it. `None` = follow the GGUF header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtp: Option<bool>,
 }
 
 impl Default for RegistryEntry {
@@ -223,6 +228,7 @@ impl Default for RegistryEntry {
             tensor_parallel_size: None,
             gpu_memory_utilization: None,
             served_model_name: None,
+            mtp: None,
         }
     }
 }
@@ -269,12 +275,14 @@ pub struct ModelsJsonEntry {
     pub max_context_length: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub min_vram_gb: Option<u32>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hf_repo: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtp: Option<bool>,
 }
 
 impl Default for RegistryDefaults {
@@ -631,9 +639,28 @@ pub struct GgufMetadata {
     /// Bespoke-Nimble) — authoritative file ground truth that this model is
     /// served via `/v1/systemone`, not chat.
     pub decision_type: Option<String>,
+    /// Drafting-head (multi-token prediction) layer count from
+    /// `{arch}.nextn_predict_layers`. `Some(n > 0)` means llama.cpp can run
+    /// MTP self-speculation with `--spec-type draft-mtp`.
+    pub nextn_predict_layers: Option<u64>,
+    /// `{arch}.attention.head_count_kv` (scalar only; per-layer arrays are ignored).
+    pub head_count_kv: Option<u64>,
+    /// `{arch}.attention.head_count`.
+    pub head_count: Option<u64>,
+    /// `{arch}.embedding_length`.
+    pub embedding_length: Option<u64>,
+    /// `{arch}.attention.key_length` (per-head K dim).
+    pub key_length: Option<u64>,
+    /// `{arch}.attention.value_length` (per-head V dim).
+    pub value_length: Option<u64>,
 }
 
 impl GgufMetadata {
+    /// True when the file carries an MTP drafting head.
+    pub fn has_drafting_head(&self) -> bool {
+        self.nextn_predict_layers.is_some_and(|n| n > 0)
+    }
+
     fn loadable_skip_reason(&self) -> Option<GgufSkipReason> {
         if !(self.version == 2 || self.version == 3) {
             return Some(GgufSkipReason::BadVersion);
@@ -707,6 +734,58 @@ fn read_gguf_u64(data: &[u8], offset: &mut usize, value_type: u32) -> Option<u64
         }
         _ => None,
     }
+}
+
+/// True for scalar GGUF integer value types (u8 … i64).
+fn is_gguf_int_type(value_type: u32) -> bool {
+    matches!(value_type, 0..=5 | 10 | 11)
+}
+
+/// Read any scalar GGUF integer. Outer `None` = truncated data; inner `None`
+/// = a negative signed value (meaningless for counts/lengths, so dropped).
+fn read_gguf_any_int(data: &[u8], offset: &mut usize, value_type: u32) -> Option<Option<u64>> {
+    let width = match value_type {
+        0 | 1 => 1,
+        2 | 3 => 2,
+        4 | 5 => 4,
+        10 | 11 => 8,
+        _ => return None,
+    };
+    let bytes = data.get(*offset..*offset + width)?;
+    *offset += width;
+    let mut raw = [0u8; 8];
+    raw[..width].copy_from_slice(bytes);
+    let unsigned = u64::from_le_bytes(raw);
+    let signed = matches!(value_type, 1 | 3 | 5 | 11);
+    let negative = signed && (bytes[width - 1] & 0x80) != 0;
+    Some(if negative { None } else { Some(unsigned) })
+}
+
+/// `key` is exactly `<arch>.<suffix>` (one architecture segment, no nesting
+/// like `<arch>.vision.<suffix>`).
+fn is_arch_key(key: &str, suffix: &str) -> bool {
+    key.strip_suffix(suffix)
+        .and_then(|prefix| prefix.strip_suffix('.'))
+        .is_some_and(|arch| !arch.is_empty() && !arch.contains('.'))
+}
+
+/// f16 KV-cache bytes per context token:
+/// `block_count * head_count_kv * (key_len + value_len) * 2`. A missing
+/// key/value length falls back to `embedding_length / head_count`. `None`
+/// when the shape cannot be derived from the header.
+pub fn kv_bytes_per_token(meta: &GgufMetadata) -> Option<u64> {
+    let blocks = meta.block_count.filter(|&n| n > 0)?;
+    let kv_heads = meta.head_count_kv.filter(|&n| n > 0)?;
+    let head_dim = || {
+        let heads = meta.head_count.filter(|&n| n > 0)?;
+        meta.embedding_length.map(|e| e / heads).filter(|&d| d > 0)
+    };
+    let key_len = meta.key_length.or_else(head_dim)?;
+    let value_len = meta.value_length.or_else(head_dim)?;
+    blocks
+        .checked_mul(kv_heads)?
+        .checked_mul(key_len.checked_add(value_len)?)?
+        .checked_mul(2)
 }
 
 fn skip_gguf_value(data: &[u8], offset: &mut usize, value_type: u32) -> Option<()> {
@@ -832,12 +911,46 @@ fn inspect_gguf_metadata(path: &Path) -> Result<GgufMetadata, GgufSkipReason> {
             metadata.context_length = Some(
                 read_gguf_u64(&data, &mut offset, value_type).ok_or(GgufSkipReason::Unreadable)?,
             );
+        } else if let Some(slot) = is_gguf_int_type(value_type)
+            .then(|| shape_slot(&mut metadata, &key))
+            .flatten()
+        {
+            *slot = read_gguf_any_int(&data, &mut offset, value_type)
+                .ok_or(GgufSkipReason::Unreadable)?;
         } else {
             skip_gguf_value(&data, &mut offset, value_type).ok_or(GgufSkipReason::Unreadable)?;
         }
     }
 
     Ok(metadata)
+}
+
+/// `Some(true)` when the GGUF at `path` has an MTP drafting head, else `None`
+/// (registration never writes `false`; that value is the operator's).
+pub fn mtp_from_header(path: &Path) -> Option<bool> {
+    inspect_gguf_metadata(path)
+        .ok()
+        .filter(GgufMetadata::has_drafting_head)
+        .map(|_| true)
+}
+
+/// Metadata field for an `<arch>.*` shape/drafting-head integer key, if any.
+fn shape_slot<'a>(metadata: &'a mut GgufMetadata, key: &str) -> Option<&'a mut Option<u64>> {
+    if is_arch_key(key, "nextn_predict_layers") {
+        Some(&mut metadata.nextn_predict_layers)
+    } else if is_arch_key(key, "attention.head_count_kv") {
+        Some(&mut metadata.head_count_kv)
+    } else if is_arch_key(key, "attention.head_count") {
+        Some(&mut metadata.head_count)
+    } else if is_arch_key(key, "embedding_length") {
+        Some(&mut metadata.embedding_length)
+    } else if is_arch_key(key, "attention.key_length") {
+        Some(&mut metadata.key_length)
+    } else if is_arch_key(key, "attention.value_length") {
+        Some(&mut metadata.value_length)
+    } else {
+        None
+    }
 }
 
 /// Cheap prefix-only validation: filename → header → architecture/type metadata.
@@ -1111,6 +1224,9 @@ fn merge_registry_entry(target: &mut RegistryEntry, incoming: &RegistryEntry) {
     if target.served_model_name.is_none() {
         target.served_model_name = incoming.served_model_name.clone();
     }
+    if target.mtp.is_none() {
+        target.mtp = incoming.mtp;
+    }
 }
 
 fn normalize_priority_entries(entries: &mut [RegistryEntry]) {
@@ -1369,6 +1485,7 @@ impl ModelsRegistry {
                     chat_template_file: None,
                     reasoning_format: None,
                     ctx: None,
+                    mtp: entry.mtp,
                     ..RegistryEntry::default()
                 })
                 .collect(),
@@ -1402,6 +1519,7 @@ impl ModelsRegistry {
                     capabilities: entry.capabilities.clone(),
                     hf_repo: entry.hf_repo.clone(),
                     tags: tags_for_entry(entry),
+                    mtp: entry.mtp,
                 })
                 .collect(),
         }
@@ -1616,6 +1734,8 @@ impl ModelsRegistry {
                     tensor_parallel_size: existing.tensor_parallel_size,
                     gpu_memory_utilization: existing.gpu_memory_utilization,
                     served_model_name: existing.served_model_name.clone(),
+                    // Keep an operator's choice; upgrade unset entries from the header.
+                    mtp: existing.mtp.or_else(|| mtp_from_header(&path)),
                 });
                 continue;
             }
@@ -1635,6 +1755,7 @@ impl ModelsRegistry {
                 context_size: None,
                 ngl: None,
                 extra_args: Vec::new(),
+                mtp: mtp_from_header(&path),
                 ..Default::default()
             });
         }
@@ -1932,6 +2053,8 @@ impl ModelsRegistry {
             }
 
             let mut gguf_is_decision = false;
+            let mut mtp = false;
+            let mut kv_bytes = None;
             let (command, args, block_count, max_context_from_gguf, model_fingerprint) =
                 if entry_backend == "vllm" {
                     build_vllm_args(entry, &self.defaults, &models_dirs, port)?
@@ -2017,6 +2140,15 @@ impl ModelsRegistry {
                     strip_fit_flag_pairs_from_slice(&mut extra);
                     args.extend(extra);
 
+                    kv_bytes = gguf_meta.as_ref().and_then(kv_bytes_per_token);
+                    let has_head = gguf_meta
+                        .as_ref()
+                        .is_some_and(GgufMetadata::has_drafting_head);
+                    let pooling = effective_kind == "embedding" || effective_kind == "reranker";
+                    if !pooling && entry.mtp.unwrap_or(has_head) {
+                        mtp = add_mtp_flags(&mut args);
+                    }
+
                     (
                         self.defaults.llama_server.clone(),
                         args,
@@ -2065,6 +2197,10 @@ impl ModelsRegistry {
                 model_fingerprint,
                 max_context_from_gguf,
                 runtime_profile: None,
+                mtp,
+                context_auto: entry.context_size.is_none()
+                    && !args_have_flag(&effective_extra_args(entry), CONTEXT_FLAGS),
+                kv_bytes_per_token: kv_bytes,
             };
             models.insert(entry.alias.clone(), config);
         }
@@ -2265,6 +2401,47 @@ fn build_vllm_args(
     args.extend(entry.extra_args.clone());
 
     Ok((defaults.vllm_command.clone(), args, None, None, None))
+}
+
+/// Flags that pin the serving context (llama.cpp and vLLM spellings).
+const CONTEXT_FLAGS: &[&str] = &["-c", "--ctx-size", "--max-model-len"];
+
+/// True when `args` contains any of `names`, as `--flag value` or `--flag=value`.
+fn args_have_flag(args: &[String], names: &[&str]) -> bool {
+    args.iter().any(|arg| {
+        names.iter().any(|name| {
+            arg == name
+                || arg
+                    .strip_prefix(name)
+                    .is_some_and(|rest| rest.starts_with('='))
+        })
+    })
+}
+
+/// Append llama.cpp MTP self-speculation flags. Operator flags already in
+/// `args` win: an explicit `--spec-type` leaves speculation entirely to the
+/// operator (returns false); otherwise each of the draft-count, `--parallel`
+/// and flash-attention flags is added only when absent. Returns true when
+/// switchboard enabled MTP.
+fn add_mtp_flags(args: &mut Vec<String>) -> bool {
+    if args_have_flag(args, &["--spec-type"]) {
+        return false;
+    }
+    let mut add = vec!["--spec-type".to_string(), "draft-mtp".to_string()];
+    if !args_have_flag(
+        args,
+        &["--spec-draft-n-max", "--draft-max", "--draft-n", "--draft"],
+    ) {
+        add.extend(["--spec-draft-n-max".to_string(), "3".to_string()]);
+    }
+    if !args_have_flag(args, &["-np", "--parallel"]) {
+        add.extend(["--parallel".to_string(), "1".to_string()]);
+    }
+    if !args_have_flag(args, &["-fa", "--flash-attn"]) {
+        add.extend(["-fa".to_string(), "on".to_string()]);
+    }
+    args.extend(add);
+    true
 }
 
 fn extra_args_pin_ngl(extra_args: &[String]) -> bool {
@@ -2616,6 +2793,410 @@ mod tests {
             buf.extend_from_slice(&block_count.to_le_bytes());
         }
         std::fs::write(path, buf).unwrap();
+    }
+
+    /// Extra `<arch>.<suffix>` KV values for `write_gguf_kv_fixture`.
+    enum FixtureKv {
+        U32(u32),
+        U8(u8),
+        ArrI32(Vec<i32>),
+    }
+
+    /// GGUF header with `general.architecture` plus arbitrary `<arch>.<suffix>`
+    /// KV pairs (shape keys, drafting head, per-layer arrays).
+    fn write_gguf_kv_fixture(path: &Path, architecture: &str, kvs: &[(&str, FixtureKv)]) {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&1u64.to_le_bytes());
+        buf.extend_from_slice(&(1 + kvs.len() as u64).to_le_bytes());
+        write_gguf_string(&mut buf, "general.architecture");
+        buf.extend_from_slice(&GGUF_METADATA_STRING.to_le_bytes());
+        write_gguf_string(&mut buf, architecture);
+        for (suffix, value) in kvs {
+            write_gguf_string(&mut buf, &format!("{architecture}.{suffix}"));
+            match value {
+                FixtureKv::U32(v) => {
+                    buf.extend_from_slice(&GGUF_METADATA_UINT32.to_le_bytes());
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+                FixtureKv::U8(v) => {
+                    buf.extend_from_slice(&0u32.to_le_bytes());
+                    buf.push(*v);
+                }
+                FixtureKv::ArrI32(values) => {
+                    buf.extend_from_slice(&9u32.to_le_bytes());
+                    buf.extend_from_slice(&GGUF_METADATA_INT32.to_le_bytes());
+                    buf.extend_from_slice(&(values.len() as u64).to_le_bytes());
+                    for v in values {
+                        buf.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+            }
+        }
+        std::fs::write(path, buf).unwrap();
+    }
+
+    /// Qwen-style MTP model: 64 blocks, GQA 4 KV heads of 128, one drafting head.
+    fn write_mtp_gguf(path: &Path) {
+        write_gguf_kv_fixture(
+            path,
+            "qwen35",
+            &[
+                ("block_count", FixtureKv::U32(64)),
+                ("attention.head_count_kv", FixtureKv::U32(4)),
+                ("attention.key_length", FixtureKv::U32(128)),
+                ("attention.value_length", FixtureKv::U32(128)),
+                ("nextn_predict_layers", FixtureKv::U32(1)),
+            ],
+        );
+    }
+
+    fn mtp_test_registry(dir: &Path, entry: RegistryEntry) -> ModelsRegistry {
+        ModelsRegistry {
+            version: 1,
+            defaults: RegistryDefaults {
+                models_dir: dir.to_string_lossy().into_owned(),
+                base_port: 9301,
+                ..RegistryDefaults::default()
+            },
+            auto_discover: false,
+            models: vec![entry],
+        }
+    }
+
+    fn mtp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("gguf-switchboard-mtp-{name}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn reads_nextn_and_kv_shape() {
+        let dir = mtp_dir("reads-shape");
+        let path = dir.join("qwen-mtp.gguf");
+        write_mtp_gguf(&path);
+
+        let meta = validate_gguf_model(&path).expect("loadable");
+        assert_eq!(meta.nextn_predict_layers, Some(1));
+        assert_eq!(meta.head_count_kv, Some(4));
+        assert_eq!(meta.key_length, Some(128));
+        assert_eq!(meta.value_length, Some(128));
+        assert_eq!(kv_bytes_per_token(&meta), Some(64 * 4 * 256 * 2));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn reads_nextn_from_small_integer_type() {
+        let dir = mtp_dir("reads-u8");
+        let path = dir.join("qwen-mtp-u8.gguf");
+        write_gguf_kv_fixture(
+            &path,
+            "qwen35",
+            &[("nextn_predict_layers", FixtureKv::U8(2))],
+        );
+        let meta = validate_gguf_model(&path).expect("loadable");
+        assert_eq!(meta.nextn_predict_layers, Some(2));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn kv_bytes_falls_back_to_embedding_over_heads() {
+        let meta = GgufMetadata {
+            block_count: Some(32),
+            head_count_kv: Some(8),
+            head_count: Some(32),
+            embedding_length: Some(4096),
+            ..GgufMetadata::default()
+        };
+        // head dim = 4096 / 32 = 128 for both K and V.
+        assert_eq!(kv_bytes_per_token(&meta), Some(32 * 8 * 256 * 2));
+    }
+
+    #[test]
+    fn kv_shape_missing_returns_none() {
+        let dir = mtp_dir("kv-missing");
+        let path = dir.join("no-kv-heads.gguf");
+        write_gguf_kv_fixture(
+            &path,
+            "llama",
+            &[
+                ("block_count", FixtureKv::U32(32)),
+                ("attention.key_length", FixtureKv::U32(128)),
+                ("attention.value_length", FixtureKv::U32(128)),
+            ],
+        );
+        let meta = validate_gguf_model(&path).expect("loadable");
+        assert_eq!(kv_bytes_per_token(&meta), None);
+
+        // Per-layer (array-valued) head_count_kv is skipped, not misread.
+        let arr = dir.join("array-kv-heads.gguf");
+        write_gguf_kv_fixture(
+            &arr,
+            "llama",
+            &[
+                ("block_count", FixtureKv::U32(2)),
+                ("attention.head_count_kv", FixtureKv::ArrI32(vec![4, 8])),
+                ("attention.key_length", FixtureKv::U32(128)),
+                ("attention.value_length", FixtureKv::U32(128)),
+            ],
+        );
+        let meta = validate_gguf_model(&arr).expect("loadable");
+        assert_eq!(meta.head_count_kv, None);
+        assert_eq!(kv_bytes_per_token(&meta), None);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn expand_adds_mtp_flags_for_head() {
+        let dir = mtp_dir("expand-head");
+        write_mtp_gguf(&dir.join("qwen-mtp.gguf"));
+        let registry = mtp_test_registry(
+            &dir,
+            RegistryEntry {
+                alias: "qwen".to_string(),
+                file: "qwen-mtp.gguf".to_string(),
+                ..Default::default()
+            },
+        );
+
+        let models = registry.expand("llama.cpp", 24, None).unwrap();
+        let cfg = models.get("qwen").unwrap();
+        let args = &cfg.args;
+        assert!(args.windows(2).any(|w| w == ["--spec-type", "draft-mtp"]));
+        assert!(args.windows(2).any(|w| w == ["--spec-draft-n-max", "3"]));
+        assert!(args.windows(2).any(|w| w == ["--parallel", "1"]));
+        assert!(args.windows(2).any(|w| w == ["-fa", "on"]));
+        assert!(cfg.mtp);
+        assert_eq!(cfg.kv_bytes_per_token, Some(64 * 4 * 256 * 2));
+        assert!(cfg.context_auto);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn expand_mtp_false_disables() {
+        let dir = mtp_dir("expand-false");
+        write_mtp_gguf(&dir.join("qwen-mtp.gguf"));
+        let registry = mtp_test_registry(
+            &dir,
+            RegistryEntry {
+                alias: "qwen".to_string(),
+                file: "qwen-mtp.gguf".to_string(),
+                mtp: Some(false),
+                ..Default::default()
+            },
+        );
+
+        let models = registry.expand("llama.cpp", 24, None).unwrap();
+        let cfg = models.get("qwen").unwrap();
+        assert!(!cfg.args.iter().any(|a| a == "--spec-type"));
+        assert!(!cfg.args.iter().any(|a| a == "--parallel"));
+        assert!(!cfg.mtp);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn expand_no_head_no_mtp_flags() {
+        let dir = mtp_dir("expand-no-head");
+        write_minimal_gguf(&dir.join("plain.gguf"), "llama");
+        let registry = mtp_test_registry(
+            &dir,
+            RegistryEntry {
+                alias: "plain".to_string(),
+                file: "plain.gguf".to_string(),
+                context_size: Some(8192),
+                ..Default::default()
+            },
+        );
+
+        let models = registry.expand("llama.cpp", 24, None).unwrap();
+        let cfg = models.get("plain").unwrap();
+        assert!(!cfg.args.iter().any(|a| a == "--spec-type"));
+        assert!(!cfg.args.iter().any(|a| a == "-fa"));
+        assert!(!cfg.mtp);
+        assert!(!cfg.context_auto);
+        assert_eq!(cfg.kv_bytes_per_token, None);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn expand_mtp_never_for_embedding_kind() {
+        let dir = mtp_dir("expand-embedding");
+        write_mtp_gguf(&dir.join("qwen-mtp.gguf"));
+        let registry = mtp_test_registry(
+            &dir,
+            RegistryEntry {
+                alias: "qwen-embed".to_string(),
+                file: "qwen-mtp.gguf".to_string(),
+                kind: Some("embedding".to_string()),
+                mtp: Some(true),
+                ..Default::default()
+            },
+        );
+
+        let models = registry.expand("llama.cpp", 24, None).unwrap();
+        let cfg = models.get("qwen-embed").unwrap();
+        assert!(!cfg.args.iter().any(|a| a == "--spec-type"));
+        assert!(!cfg.mtp);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn expand_mtp_operator_flags_win() {
+        let dir = mtp_dir("expand-operator");
+        write_mtp_gguf(&dir.join("qwen-mtp.gguf"));
+        let registry = mtp_test_registry(
+            &dir,
+            RegistryEntry {
+                alias: "qwen".to_string(),
+                file: "qwen-mtp.gguf".to_string(),
+                extra_args: vec![
+                    "-np".to_string(),
+                    "4".to_string(),
+                    "--flash-attn".to_string(),
+                    "off".to_string(),
+                    "--ctx-size".to_string(),
+                    "32768".to_string(),
+                ],
+                ..Default::default()
+            },
+        );
+
+        let models = registry.expand("llama.cpp", 24, None).unwrap();
+        let cfg = models.get("qwen").unwrap();
+        let args = &cfg.args;
+        assert!(!args.iter().any(|a| a == "--parallel"));
+        assert!(!args.iter().any(|a| a == "-fa"));
+        assert!(args.windows(2).any(|w| w == ["--spec-type", "draft-mtp"]));
+        assert!(cfg.mtp);
+        // A context flag in extra_args pins the context.
+        assert!(!cfg.context_auto);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn expand_mtp_operator_spec_type_left_alone() {
+        let dir = mtp_dir("expand-spec-type");
+        write_mtp_gguf(&dir.join("qwen-mtp.gguf"));
+        let registry = mtp_test_registry(
+            &dir,
+            RegistryEntry {
+                alias: "qwen".to_string(),
+                file: "qwen-mtp.gguf".to_string(),
+                extra_args: vec!["--spec-type".to_string(), "ngram-simple".to_string()],
+                ..Default::default()
+            },
+        );
+
+        let models = registry.expand("llama.cpp", 24, None).unwrap();
+        let cfg = models.get("qwen").unwrap();
+        let args = &cfg.args;
+        assert_eq!(args.iter().filter(|a| *a == "--spec-type").count(), 1);
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--spec-type", "ngram-simple"])
+        );
+        assert!(!args.iter().any(|a| a == "--spec-draft-n-max"));
+        assert!(!args.iter().any(|a| a == "--parallel"));
+        assert!(!cfg.mtp);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn discover_records_mtp_and_keeps_operator_false() {
+        let dir = mtp_dir("discover");
+        write_mtp_gguf(&dir.join("qwen-mtp.gguf"));
+        write_minimal_gguf(&dir.join("plain.gguf"), "llama");
+
+        let discovered = ModelsRegistry::discover(dir.to_str().unwrap()).unwrap();
+        let entry = discovered
+            .models
+            .iter()
+            .find(|e| e.file == "qwen-mtp.gguf")
+            .unwrap();
+        assert_eq!(entry.mtp, Some(true));
+        let plain = discovered
+            .models
+            .iter()
+            .find(|e| e.file == "plain.gguf")
+            .unwrap();
+        assert_eq!(plain.mtp, None);
+
+        let mut existing = discovered.clone();
+        for e in &mut existing.models {
+            if e.file == "qwen-mtp.gguf" {
+                e.mtp = Some(false);
+            }
+        }
+        let rediscovered =
+            ModelsRegistry::discover_with_merge(dir.to_str().unwrap(), Some(&existing)).unwrap();
+        let rediscovered_with_false = rediscovered
+            .models
+            .iter()
+            .find(|e| e.file == "qwen-mtp.gguf")
+            .unwrap();
+        assert_eq!(rediscovered_with_false.mtp, Some(false));
+
+        // An entry from before this field existed (mtp = None) is upgraded.
+        let mut legacy = discovered.clone();
+        for e in &mut legacy.models {
+            e.mtp = None;
+        }
+        let upgraded =
+            ModelsRegistry::discover_with_merge(dir.to_str().unwrap(), Some(&legacy)).unwrap();
+        assert_eq!(
+            upgraded
+                .models
+                .iter()
+                .find(|e| e.file == "qwen-mtp.gguf")
+                .unwrap()
+                .mtp,
+            Some(true)
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn mtp_survives_json_export_round_trip() {
+        let registry = ModelsRegistry {
+            version: 1,
+            defaults: RegistryDefaults::default(),
+            auto_discover: false,
+            models: vec![
+                RegistryEntry {
+                    alias: "off".to_string(),
+                    file: "off.gguf".to_string(),
+                    mtp: Some(false),
+                    ..Default::default()
+                },
+                RegistryEntry {
+                    alias: "unset".to_string(),
+                    file: "unset.gguf".to_string(),
+                    ..Default::default()
+                },
+            ],
+        };
+        let json = serde_json::to_string(&registry.to_json_export()).unwrap();
+        assert!(json.contains("\"mtp\":false"));
+        // `None` stays out of the file.
+        assert_eq!(json.matches("\"mtp\"").count(), 1);
+
+        let export: ModelsJsonExport = serde_json::from_str(&json).unwrap();
+        let back = ModelsRegistry::from_json_export(export).unwrap();
+        let off = back.models.iter().find(|e| e.alias == "off").unwrap();
+        assert_eq!(off.mtp, Some(false));
+        let unset = back.models.iter().find(|e| e.alias == "unset").unwrap();
+        assert_eq!(unset.mtp, None);
     }
 
     #[test]

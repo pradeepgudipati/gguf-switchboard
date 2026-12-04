@@ -284,6 +284,9 @@ mod tests {
                 reason: "test".into(),
                 profile_source: "test".into(),
             }),
+            mtp: false,
+            context_auto: false,
+            kv_bytes_per_token: None,
         }
     }
 

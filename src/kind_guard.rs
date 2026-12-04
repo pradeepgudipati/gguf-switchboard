@@ -54,6 +54,9 @@ mod tests {
             model_fingerprint: None,
             max_context_from_gguf: None,
             runtime_profile: None,
+            mtp: false,
+            context_auto: false,
+            kv_bytes_per_token: None,
         }
     }
 

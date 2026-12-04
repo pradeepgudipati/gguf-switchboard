@@ -215,6 +215,17 @@ pub struct ModelConfig {
     /// The active runtime profile after a successful load.
     #[serde(default, skip_serializing)]
     pub runtime_profile: Option<RuntimeProfile>,
+    /// True when switchboard added the MTP self-speculation flags
+    /// (`--spec-type draft-mtp ...`) to `args`.
+    #[serde(default, skip_serializing)]
+    pub mtp: bool,
+    /// True when the context is switchboard's to size: no per-model
+    /// `context_size` and no context flag in `extra_args`.
+    #[serde(default, skip_serializing)]
+    pub context_auto: bool,
+    /// f16 KV-cache bytes per context token from the GGUF shape, when known.
+    #[serde(default, skip_serializing)]
+    pub kv_bytes_per_token: Option<u64>,
 }
 
 /// The effective load profile that was used to successfully start a model.
