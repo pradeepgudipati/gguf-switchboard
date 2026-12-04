@@ -33,7 +33,13 @@ DISCOVER_MODELS_DIR="${MODELS_DIR:-}"
 MODELS_DIR="${STATE_DIR}/models"
 CONFIG_FILE="${INSTALL_DIR}/config.toml"
 MODELS_FILE="${INSTALL_DIR}/models.toml"
+# Canonical file-log directory (service default). The legacy relative
+# `logs/` under $INSTALL_DIR is kept working for older configs that still
+# point there — both are provisioned writable for $SERVICE_USER below.
+LOG_DIR="${STATE_DIR}/logs"
+LEGACY_LOG_DIR="${INSTALL_DIR}/logs"
 BIN="/usr/local/bin/gguf-switchboard"
+GGS_SHIM="/usr/local/bin/ggs"
 LLAMA_SERVER="/usr/local/bin/llama-server"
 LLAMA_RELEASE_CHANNEL="${LLAMA_RELEASE_CHANNEL:-stable}"
 VLLM_RELEASE_CHANNEL="${VLLM_RELEASE_CHANNEL:-stable}"
@@ -171,6 +177,8 @@ ensure_system_directories() {
         "$INSTALL_DIR" \
         "$MODELS_DIR" \
         "$VLLM_MODELS_DIR" \
+        "$LOG_DIR" \
+        "$LEGACY_LOG_DIR" \
         "$ETC_DIR"
 
     # STATE_DIR (usage.db): owned by service user, writable by owner only.
@@ -183,6 +191,58 @@ ensure_system_directories() {
     sudo chown -R "${SERVICE_USER}:${SERVICE_GROUP}" "$MODELS_DIR" "$VLLM_MODELS_DIR"
     sudo find "$MODELS_DIR" "$VLLM_MODELS_DIR" -type d -exec chmod 2775 {} \;
     sudo find "$MODELS_DIR" "$VLLM_MODELS_DIR" -type f -exec chmod 664 {} \;
+
+    # Log directories: the service (ggs) must always be able to create/append
+    # the daily-rotated file. A root-owned logs/ dir or file here used to
+    # crash the service in a restart loop (tracing-appender EACCES panic).
+    # Canonical dir is service-owned; the legacy dir under $INSTALL_DIR stays
+    # deploy-owner-owned but group-writable so ggs can write via the group.
+    sudo chown -R "${SERVICE_USER}:${SERVICE_GROUP}" "$LOG_DIR"
+    sudo chmod 2775 "$LOG_DIR"
+    sudo find "$LOG_DIR" -type d -exec chmod 2775 {} \; 2>/dev/null || true
+    sudo find "$LOG_DIR" -type f -exec chmod 664 {} \; 2>/dev/null || true
+    sudo chown "${DEPLOY_OWNER}:${SERVICE_GROUP}" "$LEGACY_LOG_DIR" 2>/dev/null || true
+    sudo chmod 2775 "$LEGACY_LOG_DIR" 2>/dev/null || true
+}
+
+# Every sudo-capable user should be able to run deploy and `ggs` model
+# commands without hitting ownership walls. Shared trees are group-writable
+# for $SERVICE_GROUP with setgid (see ensure_system_directories /
+# fix_install_ownership), but that only helps users who are actually *in*
+# the group — so enrol all of them here. Safe to re-run: only adds missing
+# memberships, never removes.
+ensure_ggs_group_for_sudo_users() {
+    echo "==> Ensuring sudo users are in the $SERVICE_GROUP group..."
+    local -a candidates=()
+    if getent group sudo >/dev/null 2>&1; then
+        local members
+        members="$(getent group sudo | cut -d: -f4 | tr ',' ' ')"
+        for u in $members; do
+            [[ -n "$u" ]] && candidates+=("$u")
+        done
+    fi
+    candidates+=("$DEPLOY_OWNER")
+    [[ -n "${SUDO_USER:-}" ]] && candidates+=("$SUDO_USER")
+    # Deduplicate.
+    local -a unique=()
+    local u seen seen_u
+    for u in "${candidates[@]}"; do
+        seen=false
+        for seen_u in ${unique[@]+"${unique[@]}"}; do
+            [[ "$seen_u" == "$u" ]] && { seen=true; break; }
+        done
+        [[ "$seen" == "true" ]] || unique+=("$u")
+    done
+    for u in ${unique[@]+"${unique[@]}"}; do
+        if id "$u" >/dev/null 2>&1; then
+            if id -nG "$u" 2>/dev/null | tr ' ' '\n' | grep -qx "$SERVICE_GROUP"; then
+                echo "    $u already in $SERVICE_GROUP"
+            else
+                echo "    Adding $u to $SERVICE_GROUP..."
+                sudo usermod -aG "$SERVICE_GROUP" "$u" || echo "    WARNING: could not add $u to $SERVICE_GROUP" >&2
+            fi
+        fi
+    done
 }
 
 # Shared project tree: deploy owner + ggs group (setgid dirs).
@@ -309,17 +369,39 @@ prompt_cleanup_legacy_installs() {
 # Root-owned files (from `sudo` runs) break the ggs service user at runtime.
 # Repair ownership on exactly the paths ggs touches, touching only mismatches
 # (`find ! -user/! -group`): state, models, install tree (config / registry /
-# vllm-runtime), plus a custom VLLM_PROJECT_DIR when it lives outside the
-# install tree. Binaries stay root-owned (ggs only needs execute). Runs right
-# before validate_runtime_access so validation verifies the repaired state.
+# vllm-runtime), both log dirs, plus a custom VLLM_PROJECT_DIR when it lives
+# outside the install tree. Binaries stay root-owned (ggs only needs execute).
+# Group-writability is (re-)asserted on every shared dir/file so a file
+# created by one sudo user (umask 022, wrong group) does not lock out ggs or
+# the next sudo user. Runs right before validate_runtime_access so validation
+# verifies the repaired state.
 repair_runtime_ownership() {
     echo "==> Repairing ownership on service paths..."
+    sudo mkdir -p "$LOG_DIR" "$LEGACY_LOG_DIR" 2>/dev/null || true
     sudo find "$STATE_DIR" "$MODELS_DIR" "$VLLM_MODELS_DIR" \
         \( ! -user "$SERVICE_USER" -o ! -group "$SERVICE_GROUP" \) \
         -exec chown "${SERVICE_USER}:${SERVICE_GROUP}" {} + 2>/dev/null || true
+    # Log files must be service-writable even when a prior `sudo` run left
+    # root-owned dirs/files behind (the old EACCES crash-loop).
+    sudo find "$LOG_DIR" \
+        \( ! -user "$SERVICE_USER" -o ! -group "$SERVICE_GROUP" \) \
+        -exec chown "${SERVICE_USER}:${SERVICE_GROUP}" {} + 2>/dev/null || true
+    sudo find "$LEGACY_LOG_DIR" -maxdepth 0 \
+        \( ! -group "$SERVICE_GROUP" \) \
+        -exec chgrp "$SERVICE_GROUP" {} + 2>/dev/null || true
+    sudo find "$LEGACY_LOG_DIR" -mindepth 1 \
+        \( ! -user "$DEPLOY_OWNER" -o ! -group "$SERVICE_GROUP" \) \
+        -exec chown "${DEPLOY_OWNER}:${SERVICE_GROUP}" {} + 2>/dev/null || true
     sudo find "$INSTALL_DIR" \
         \( ! -user "$DEPLOY_OWNER" -o ! -group "$SERVICE_GROUP" \) \
         -exec chown "${DEPLOY_OWNER}:${SERVICE_GROUP}" {} + 2>/dev/null || true
+    # Re-assert shared writability (dirs setgid so new files inherit ggs).
+    sudo find "$MODELS_DIR" "$VLLM_MODELS_DIR" "$LOG_DIR" "$LEGACY_LOG_DIR" -type d \
+        -exec chmod 2775 {} + 2>/dev/null || true
+    sudo find "$MODELS_DIR" "$VLLM_MODELS_DIR" "$LOG_DIR" "$LEGACY_LOG_DIR" -type f \
+        ! -perm -g+rw -exec chmod g+rw {} + 2>/dev/null || true
+    sudo find "$INSTALL_DIR" -type d -exec chmod g+rwX {} + 2>/dev/null || true
+    sudo find "$INSTALL_DIR" -type d -exec chmod g+s {} + 2>/dev/null || true
     sudo find "$INSTALL_DIR" -type f ! -perm -g+r \
         -exec chmod g+r {} + 2>/dev/null || true
     if [[ -n "${VLLM_PROJECT_DIR:-}" && -d "$VLLM_PROJECT_DIR" ]] && [[ "$(readlink -f "$VLLM_PROJECT_DIR")" != "$(readlink -f "$INSTALL_DIR")"* ]]; then
@@ -346,6 +428,8 @@ sync_project_to_install() {
         --exclude '/config.toml' \
         --exclude '/models.toml' \
         --exclude '/models.json' \
+        --exclude '/logs/' \
+        --exclude 'logs/' \
         --include '/vllm-runtime/uv.lock' \
         --exclude '/vllm-runtime/.venv/' \
         "${source_dir}/" \
@@ -384,6 +468,10 @@ priority_load_cooldown_secs = 300
 models_rescan_interval_secs = 86400
 database_path = "${STATE_DIR}/usage.db"
 models_file = "${MODELS_FILE}"
+
+[logging]
+log_dir = "${LOG_DIR}"
+retention_days = 14
 EOF
 
     if [[ ! -f "$CONFIG_FILE" ]]; then
@@ -403,11 +491,61 @@ EOF
         else
             echo "database_path = \"${STATE_DIR}/usage.db\"" | sudo tee -a "$CONFIG_FILE" >/dev/null
         fi
+        # File logging must never resolve to an unprovisioned relative dir.
+        # Fresh installs get [logging] above; here, backfill it when missing
+        # and migrate the fragile bare `log_dir = "logs"` to the canonical
+        # service-owned dir. Custom absolute paths are left untouched.
+        if sudo grep -q '^[[:space:]]*log_dir[[:space:]]*=' "$CONFIG_FILE"; then
+            sudo sed -i.bak -e "s|^[[:space:]]*log_dir[[:space:]]*=[[:space:]]*\"logs\"[[:space:]]*$|log_dir = \"${LOG_DIR}\"|" "$CONFIG_FILE"
+        elif sudo grep -q '^\[logging\]' "$CONFIG_FILE"; then
+            echo "log_dir = \"${LOG_DIR}\"" | sudo tee -a "$CONFIG_FILE" >/dev/null
+        else
+            {
+                echo ""
+                echo "[logging]"
+                echo "log_dir = \"${LOG_DIR}\""
+                echo "retention_days = 14"
+            } | sudo tee -a "$CONFIG_FILE" >/dev/null
+        fi
         sudo rm -f "${CONFIG_FILE}.bak"
         sudo chown "${DEPLOY_OWNER}:${SERVICE_GROUP}" "$CONFIG_FILE"
         sudo chmod 664 "$CONFIG_FILE"
     fi
     rm -f "$tmp"
+}
+
+# Ensure the configured log dir exists with service-writable ownership.
+# Reads log_dir from $CONFIG_FILE (absolute or relative-to-$INSTALL_DIR) and
+# falls back to both well-known dirs. Called after write_system_config so a
+# custom absolute log_dir is honoured instead of silently ignored.
+ensure_configured_log_dir() {
+    local log_dir=""
+    log_dir="$(sudo grep -E '^[[:space:]]*log_dir[[:space:]]*=' "$CONFIG_FILE" 2>/dev/null | tail -n 1 | sed -E 's/^[^"]*"([^"]*)".*/\1/')"
+    local -a dirs=("$LOG_DIR" "$LEGACY_LOG_DIR")
+    if [[ -n "$log_dir" ]]; then
+        if [[ "$log_dir" == /* ]]; then
+            dirs+=("$log_dir")
+        else
+            dirs+=("$INSTALL_DIR/$log_dir")
+        fi
+    fi
+    local d seen_d seen
+    local -a done_dirs=()
+    for d in ${dirs[@]+"${dirs[@]}"}; do
+        seen_d=false
+        for seen in ${done_dirs[@]+"${done_dirs[@]}"}; do
+            [[ "$seen" == "$d" ]] && { seen_d=true; break; }
+        done
+        [[ "$seen_d" == "true" ]] && continue
+        done_dirs+=("$d")
+        sudo mkdir -p "$d" 2>/dev/null || true
+        if [[ "$d" == "$LEGACY_LOG_DIR" || "$d" == "$INSTALL_DIR/"* ]]; then
+            sudo chown "${DEPLOY_OWNER}:${SERVICE_GROUP}" "$d" 2>/dev/null || sudo chown "${SERVICE_USER}:${SERVICE_GROUP}" "$d" 2>/dev/null || true
+        else
+            sudo chown "${SERVICE_USER}:${SERVICE_GROUP}" "$d" 2>/dev/null || true
+        fi
+        sudo chmod 2775 "$d" 2>/dev/null || true
+    done
 }
 
 legacy_models_dir() {
@@ -811,7 +949,7 @@ deploy_user_can_write() {
 
 validate_runtime_access() {
     echo "==> Validating runtime access as $SERVICE_USER..."
-    local failed=0 effective_vllm_command effective_vllm_project
+    local failed=0 effective_vllm_command effective_vllm_project configured_log_dir sudo_members sudo_user
     sudo -u "$SERVICE_USER" test -r "$CONFIG_FILE" || {
         echo "ERROR: $SERVICE_USER cannot read $CONFIG_FILE" >&2
         failed=1
@@ -865,8 +1003,56 @@ validate_runtime_access() {
         echo "ERROR: $SERVICE_USER cannot write $STATE_DIR (usage.db)" >&2
         failed=1
     }
+    # File logging must never crash the service: probe-create a file as ggs
+    # in every log dir the service might use (canonical, legacy relative,
+    # and the configured one). This is the check that would have caught the
+    # EACCES restart-loop before the service was started.
+    service_user_can_write() {
+        local dir="$1"
+        local probe
+        probe="${dir}/.service-write-probe-$$"
+        sudo -u "$SERVICE_USER" touch "$probe" 2>/dev/null || return 1
+        sudo -u "$SERVICE_USER" rm -f "$probe" 2>/dev/null || true
+        return 0
+    }
+    service_user_can_write "$LOG_DIR" || {
+        echo "ERROR: $SERVICE_USER cannot write $LOG_DIR (file logging)" >&2
+        failed=1
+    }
+    service_user_can_write "$LEGACY_LOG_DIR" || {
+        echo "ERROR: $SERVICE_USER cannot write $LEGACY_LOG_DIR (legacy file logging)" >&2
+        failed=1
+    }
+    configured_log_dir="$(sudo grep -E '^[[:space:]]*log_dir[[:space:]]*=' "$CONFIG_FILE" 2>/dev/null | tail -n 1 | sed -E 's/^[^"]*"([^"]*)".*/\1/')"
+    if [[ -n "${configured_log_dir:-}" && "$configured_log_dir" != "$LOG_DIR" && "$configured_log_dir" != "$LEGACY_LOG_DIR" ]]; then
+        if [[ "$configured_log_dir" == /* ]]; then
+            service_user_can_write "$configured_log_dir" || {
+                echo "ERROR: $SERVICE_USER cannot write configured log_dir $configured_log_dir" >&2
+                failed=1
+            }
+        else
+            service_user_can_write "$INSTALL_DIR/$configured_log_dir" || {
+                echo "ERROR: $SERVICE_USER cannot write configured log_dir $INSTALL_DIR/$configured_log_dir" >&2
+                failed=1
+            }
+        fi
+    fi
     # Deploy-user write access is convenient for interactive model pulls,
-    # but is not required for the system service to run.
+    # but is not required for the system service to run. Check every sudo
+    # user (not just $DEPLOY_OWNER) so `ggs models pull` works for the whole
+    # admin team regardless of who ran deploy.
+    if getent group sudo >/dev/null 2>&1; then
+        sudo_members="$(getent group sudo | cut -d: -f4 | tr ',' ' ')"
+        for sudo_user in $sudo_members; do
+            [[ -n "$sudo_user" ]] || continue
+            id "$sudo_user" >/dev/null 2>&1 || continue
+            [[ "$sudo_user" == "$SERVICE_USER" ]] && continue
+            deploy_user_can_write "$sudo_user" "$MODELS_DIR" || {
+                echo "WARNING: $sudo_user cannot write $MODELS_DIR (interactive model pulls may fail)" >&2
+                echo "         Run as $sudo_user: newgrp $SERVICE_GROUP  (or log out and back in)" >&2
+            }
+        done
+    fi
     if [[ "$DEPLOY_OWNER" != "root" ]] && id "$DEPLOY_OWNER" >/dev/null 2>&1; then
         deploy_user_can_write "$DEPLOY_OWNER" "$MODELS_DIR" || {
             echo "WARNING: $DEPLOY_OWNER cannot write $MODELS_DIR (interactive model pulls may fail)" >&2
@@ -878,6 +1064,14 @@ validate_runtime_access() {
         }
     fi
     return "$failed"
+}
+
+# System-wide `ggs` shortcut: a symlink in /usr/local/bin works for every
+# user on PATH (unlike a shell-rc alias, which only covers the deploying
+# user). Keeps backward compat with the existing `alias ggs=...` offer.
+install_ggs_shim() {
+    echo "==> Installing system-wide ggs shortcut ($GGS_SHIM)..."
+    sudo ln -sf "$(basename "$BIN")" "$GGS_SHIM"
 }
 
 print_models_from_status() {
@@ -908,7 +1102,7 @@ print_models_from_status() {
 }
 
 print_deploy_checklist() {
-    local models_ok="✗" db_ok="✗" svc_enabled="✗" svc_active="✗" http_ok="✗" spawn_ok="✗"
+    local models_ok="✗" db_ok="✗" svc_enabled="✗" svc_active="✗" http_ok="✗" spawn_ok="✗" logs_ok="✗"
     id "$SERVICE_USER" >/dev/null 2>&1 && echo "✓ $SERVICE_USER service account exists" || echo "✗ $SERVICE_USER service account missing"
     [[ -d "$INSTALL_DIR" && -d "$MODELS_DIR" && -d "$VLLM_MODELS_DIR" ]] && echo "✓ shared directories created" || echo "✗ shared directories missing"
     [[ -x "$BIN" ]] && echo "✓ binary installed ($BIN)" || echo "✗ binary missing"
@@ -918,6 +1112,12 @@ print_deploy_checklist() {
     echo "$models_ok models readable by $SERVICE_USER"
     sudo -u "$SERVICE_USER" test -w "$STATE_DIR" && db_ok="✓"
     echo "$db_ok usage.db directory writable by $SERVICE_USER"
+    if sudo -u "$SERVICE_USER" touch "$LOG_DIR/.deploy-check-$$" 2>/dev/null; then
+        sudo -u "$SERVICE_USER" rm -f "$LOG_DIR/.deploy-check-$$" 2>/dev/null || true
+        logs_ok="✓"
+    fi
+    echo "$logs_ok log directory writable by $SERVICE_USER ($LOG_DIR)"
+    [[ -x "$GGS_SHIM" || -L "$GGS_SHIM" ]] && echo "✓ ggs shortcut available system-wide ($GGS_SHIM)" || echo "✗ ggs shortcut missing ($GGS_SHIM)"
     systemctl is-enabled --quiet gguf-switchboard 2>/dev/null && svc_enabled="✓"
     echo "$svc_enabled service enabled"
     systemctl is-active --quiet gguf-switchboard 2>/dev/null && svc_active="✓"
@@ -1213,8 +1413,11 @@ sudo systemctl stop gguf-switchboard 2>/dev/null || true
 
 ensure_service_account
 ensure_system_directories
+ensure_ggs_group_for_sudo_users
 
 # Add the deploying user to the ggs group so they can write to MODELS_DIR.
+# (ensure_ggs_group_for_sudo_users above already covers all sudo users; this
+# keeps the explicit NOTE for the common single-admin case.)
 if [[ "$DEPLOY_OWNER" != "root" ]] && id "$DEPLOY_OWNER" >/dev/null 2>&1; then
     if ! id -nG "$DEPLOY_OWNER" 2>/dev/null | tr ' ' '\n' | grep -qx "$SERVICE_GROUP"; then
         echo "==> Adding $DEPLOY_OWNER to the $SERVICE_GROUP group..."
@@ -1362,6 +1565,8 @@ fi
 
 sync_project_to_install "$SOURCE_DIR"
 write_system_config
+ensure_configured_log_dir
+install_ggs_shim
 
 if [[ "$SKIP_VLLM" != "true" ]]; then
     echo "==> Checking vLLM ${VLLM_RELEASE_CHANNEL} release at ${VLLM_PROJECT_DIR}..."

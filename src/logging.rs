@@ -25,9 +25,48 @@ use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 
 /// Held for the life of the process. Dropping a guard flushes/shuts down its
 /// background logging thread, so `main` must keep this alive until shutdown.
+/// `_file` is `None` when file logging was unavailable (e.g. the log
+/// directory is not writable): the process keeps running on stdout-only
+/// logging instead of panicking (systemd crash-looped on the old behaviour).
 pub struct LogGuards {
     _stdout: non_blocking::WorkerGuard,
-    _file: non_blocking::WorkerGuard,
+    _file: Option<non_blocking::WorkerGuard>,
+}
+
+/// Probe that `dir` is usable for log files: create and remove a temp file.
+/// `create_dir_all` succeeding is not enough — the directory may exist but be
+/// owned by another user (e.g. a root-owned `logs/` from a `sudo` run), in
+/// which case `tracing_appender::rolling` panics on open with `EACCES`.
+fn probe_dir_writable(dir: &str) -> std::io::Result<()> {
+    let probe = std::path::Path::new(dir).join(format!(".write-probe-{}", std::process::id()));
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&probe)?;
+    std::fs::remove_file(&probe)?;
+    Ok(())
+}
+
+fn init_stdout_only() -> LogGuards {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let (stdout_writer, stdout_guard) = non_blocking(std::io::stdout());
+    let stdout_layer = fmt::layer()
+        .json()
+        .with_target(true)
+        .with_thread_ids(true)
+        .with_file(true)
+        .with_line_number(true)
+        .with_writer(stdout_writer);
+
+    let _ = tracing_subscriber::registry()
+        .with(filter)
+        .with(stdout_layer)
+        .try_init();
+
+    LogGuards {
+        _stdout: stdout_guard,
+        _file: None,
+    }
 }
 
 /// Initialise global JSON logging to stdout **and** a daily-rotated file.
@@ -35,15 +74,39 @@ pub struct LogGuards {
 /// `log_dir` holds files named `gguf-switchboard.log.YYYY-MM-DD`; files older
 /// than `retention_days` are deleted on startup. Level comes from `RUST_LOG`
 /// (default `info`). Safe to call once per process; later calls are ignored.
+///
+/// File logging is best-effort: when the directory cannot be created, is not
+/// writable, or the rolling appender itself fails (it panics internally on
+/// `EACCES` instead of returning a `Result`), a warning goes to stderr and
+/// the process continues with stdout-only logging rather than crashing.
 pub fn init_logging(log_dir: &str, retention_days: u64) -> LogGuards {
     if let Err(e) = std::fs::create_dir_all(log_dir) {
-        eprintln!("warning: could not create log dir '{log_dir}': {e}");
+        eprintln!(
+            "warning: could not create log dir '{log_dir}': {e}; continuing with stdout-only logging"
+        );
+        return init_stdout_only();
+    }
+    if let Err(e) = probe_dir_writable(log_dir) {
+        eprintln!(
+            "warning: log dir '{log_dir}' is not writable ({e}); continuing with stdout-only logging"
+        );
+        return init_stdout_only();
     }
     cleanup_old_logs(log_dir, retention_days);
 
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
 
-    let file_appender = rolling::daily(log_dir, "gguf-switchboard.log");
+    let file_appender = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        rolling::daily(log_dir, "gguf-switchboard.log")
+    })) {
+        Ok(appender) => appender,
+        Err(_) => {
+            eprintln!(
+                "warning: could not initialise log file in '{log_dir}'; continuing with stdout-only logging"
+            );
+            return init_stdout_only();
+        }
+    };
     let (file_writer, file_guard) = non_blocking(file_appender);
     let (stdout_writer, stdout_guard) = non_blocking(std::io::stdout());
 
@@ -72,7 +135,7 @@ pub fn init_logging(log_dir: &str, retention_days: u64) -> LogGuards {
 
     LogGuards {
         _stdout: stdout_guard,
-        _file: file_guard,
+        _file: Some(file_guard),
     }
 }
 
@@ -337,6 +400,28 @@ mod tests {
         assert!(!old.exists(), "old rotated log should be deleted");
         assert!(recent.exists(), "today's log should be kept");
         assert!(tmp.path().join("other.txt").exists());
+    }
+
+    #[test]
+    fn probe_detects_writable_dir() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_str().expect("utf8");
+        assert!(probe_dir_writable(dir).is_ok());
+        // No probe file is left behind.
+        assert!(
+            std::fs::read_dir(tmp.path())
+                .expect("read dir")
+                .next()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn probe_fails_when_path_is_a_file() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let file = tmp.path().join("not-a-dir");
+        std::fs::write(&file, "x").expect("write");
+        assert!(probe_dir_writable(file.to_str().expect("utf8")).is_err());
     }
 
     #[test]
