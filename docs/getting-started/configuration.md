@@ -601,7 +601,7 @@ The planned launch is tried first. If it fails for lack of memory or times out, 
 | 2 | Context at 50%, KV cache `q8_0` |
 | 3 | Minimum context, `q8_0` KV, MTP off, and layers moved to CPU only if the weights still do not fit |
 
-A level that cannot possibly fit is skipped. A reduced load logs a warning and reports `reduced: true` on `/status` (and `profile_source: "auto-fit-reduced"` on the runtime endpoint); it is never written to `models.toml`, and the next load tries full size again. If level 3 fails, the load fails with a message saying what was tried and what to change. Embedding, reranker and vLLM models keep their own planning (`max_attempts` applies there).
+A level that cannot possibly fit is skipped. A reduced load logs a warning and reports `reduced: true` on `/status` (and `profile_source: "auto-fit-reduced"` on the runtime endpoint); it is never written to `models.toml`, and the next load plans full size again. Chat profiles are not cached; `cache_profiles` applies to embedding and reranker models. On hosts where no GPU is detected and `vram_gb` is unset (e.g. Apple Metal, AMD), configured context and `-ngl` are used as written. If level 3 fails, the load fails with a message saying what was tried and what to change. Embedding, reranker and vLLM models keep their own planning (`max_attempts` applies there).
 
 ### Multi-token prediction (MTP)
 

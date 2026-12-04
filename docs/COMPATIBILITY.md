@@ -54,7 +54,7 @@ gguf-switchboard forwards requests to the selected llama.cpp or vLLM process. Co
 | HF metadata enrichment | Supported | Automatic sync on launch/refresh; `sync-hf-metadata` CLI |
 | Model management CLI | Supported | GGUF: `models search/files/pull`; Safetensors: `models search vllm` and `models pull vllm` |
 | Swagger UI model picker | Supported | Live model dropdown from OpenAPI spec; hides endpoints by model kind |
-| Known-good profile caching | Supported | Successful load profiles cached to `model-profiles.json` |
+| Known-good profile caching | Supported | Embedding/reranker load profiles cached to `model-profiles.json`; chat models are planned afresh |
 
 ## Backend and format boundaries
 

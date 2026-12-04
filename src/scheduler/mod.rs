@@ -1382,7 +1382,9 @@ impl SchedulerInner {
             .cloned()
             .ok_or_else(|| RuntimeError::ModelNotFound(model_id.to_string()))?;
 
-        let base_args = self.effective_args(model_id).await?;
+        // Always plan from the configured args: `runtime_args` still holds the
+        // previous attempt, which may have been a reduced one.
+        let base_args = model_cfg.args.clone();
         let model_path = crate::ngl::model_path_from_args(&base_args)
             .unwrap_or("")
             .to_string();
@@ -1417,11 +1419,12 @@ impl SchedulerInner {
             model_cfg.context_auto,
             model_cfg.kv_bytes_per_token,
         );
-        if !is_pooling_kind(&model_cfg.kind) {
-            // Cache epoch: profiles from the old ladder must not be replayed.
-            model.model_fingerprint =
-                format!("{}:v2:mtp={}", model.model_fingerprint, model_cfg.mtp);
-        }
+        keep_configured_layout(
+            &mut model,
+            &hardware,
+            vram_override,
+            crate::ngl::get_ngl(&base_args),
+        );
         if is_pooling_kind(&model_cfg.kind) && self.config.embedding_fit.enabled {
             // The `-vN` suffix is a cache epoch. Bump it whenever the planner's
             // embedding sizing changes so profiles cached under the old rules
@@ -1434,11 +1437,12 @@ impl SchedulerInner {
         }
 
         // Check profile cache first.
-        let mut profile_store = if self.config.fit.cache_profiles {
-            Some(ProfileStore::load(&default_profile_store_path()))
-        } else {
-            None
-        };
+        let mut profile_store =
+            if uses_profile_cache(self.config.fit.cache_profiles, &model_cfg.kind) {
+                Some(ProfileStore::load(&default_profile_store_path()))
+            } else {
+                None
+            };
         metrics::record_phase(
             model_id,
             metrics::phase::PLAN,
@@ -2103,6 +2107,27 @@ fn record_loaded_resources(model_id: &str, context: u32) {
     info!(model = %model_id, context, vram_used_mb = used_mb, "Model resources");
 }
 
+/// Chat plans are sized from the VRAM free at that moment, so replaying one
+/// would outlive the pressure (or settings) that shaped it.
+fn uses_profile_cache(cache_profiles: bool, kind: &str) -> bool {
+    cache_profiles && is_pooling_kind(kind)
+}
+
+/// With no GPU detected and no `vram_gb`, capacity is only a guess: don't
+/// resize context or move layers to CPU on the strength of it.
+fn keep_configured_layout(
+    model: &mut crate::fit::ModelSummary,
+    hardware: &crate::fit::HardwareSummary,
+    vram_override: Option<u32>,
+    configured_ngl: Option<u32>,
+) {
+    if hardware.gpus.is_empty() && vram_override.is_none() {
+        model.context_auto = false;
+        model.ngl_pinned = true;
+        model.pinned_ngl = model.pinned_ngl.or(configured_ngl);
+    }
+}
+
 /// llama-server args for `plan`, dropping switchboard's MTP flags when the plan
 /// runs without MTP.
 fn plan_args(base: &[String], plan: &crate::fit::FitPlan, model_mtp: bool) -> Vec<String> {
@@ -2156,5 +2181,89 @@ mod tool_capability_tests {
         let verdict = ToolCapability::Failed("no_tool_calls");
         let json = serde_json::to_value(verdict).unwrap();
         assert_eq!(json, serde_json::json!({"failed": "no_tool_calls"}));
+    }
+}
+
+#[cfg(test)]
+mod review_fix_tests {
+    use super::*;
+
+    fn registry_like_config() -> Config {
+        let mut config: Config = toml::from_str(
+            r#"
+            bind = "127.0.0.1:0"
+            [models.qwen]
+            backend = "llama.cpp"
+            display_name = "q"
+            command = "/nonexistent/llama-server"
+            args = ["-m", "/nonexistent/q.gguf", "-c", "32768", "-ngl", "999", "--spec-type", "draft-mtp"]
+            backend_url = "http://127.0.0.1:1/v1"
+            health_url = "http://127.0.0.1:1/health"
+            "#,
+        )
+        .unwrap();
+        let model = config.models.get_mut("qwen").unwrap();
+        model.model_fingerprint = Some("q.gguf:1".to_string());
+        model.mtp = true;
+        config.startup_timeout = 1;
+        config
+    }
+
+    #[tokio::test]
+    async fn a_reload_starts_from_configured_args_not_the_last_reduction() {
+        let scheduler = Scheduler::new(registry_like_config()).await.unwrap();
+        let reduced = [
+            "-m",
+            "/nonexistent/q.gguf",
+            "-c",
+            "4096",
+            "--cache-type-k",
+            "q8_0",
+        ];
+        scheduler.inner.runtime_args.write().await.insert(
+            "qwen".to_string(),
+            reduced.iter().map(ToString::to_string).collect(),
+        );
+
+        assert!(
+            scheduler
+                .inner
+                .load_model_with_fit_planner("qwen")
+                .await
+                .is_err()
+        );
+
+        let args = scheduler.inner.runtime_args.read().await["qwen"].clone();
+        assert!(!args.iter().any(|a| a == "q8_0"), "{args:?}");
+    }
+
+    #[test]
+    fn only_pooling_models_replay_cached_profiles() {
+        assert!(!uses_profile_cache(true, "chat"));
+        assert!(uses_profile_cache(true, "embedding"));
+        assert!(!uses_profile_cache(false, "embedding"));
+    }
+
+    #[test]
+    fn without_a_detected_gpu_the_configured_layout_is_kept() {
+        let model = || {
+            crate::fit::ModelSummary::from_file("/x.gguf", None, None, None, 32768, false, None)
+                .with_sizing(false, true, Some(1))
+        };
+        let blind = crate::fit::HardwareSummary {
+            gpus: Vec::new(),
+            total_vram_mb: 12288,
+            free_vram_mb: 12288,
+            system_ram_mb: 65536,
+            hardware_fingerprint: String::new(),
+        };
+        let mut kept = model();
+        keep_configured_layout(&mut kept, &blind, None, Some(999));
+        assert!(!kept.context_auto && kept.ngl_pinned);
+        assert_eq!(kept.pinned_ngl, Some(999));
+
+        let mut told = model();
+        keep_configured_layout(&mut told, &blind, Some(48), Some(999));
+        assert!(told.context_auto && !told.ngl_pinned);
     }
 }

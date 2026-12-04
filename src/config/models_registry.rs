@@ -2013,6 +2013,20 @@ impl ModelsRegistry {
                         format!("{fname}:{size_mb}")
                     };
 
+                    // `--flag=value` is split so the planner reads and rewrites
+                    // the operator's value instead of adding a second flag.
+                    let extra: Vec<String> = extra
+                        .into_iter()
+                        .flat_map(|arg| match arg.split_once('=') {
+                            Some((flag, value))
+                                if CONTEXT_FLAGS.contains(&flag) || NGL_FLAGS.contains(&flag) =>
+                            {
+                                vec![flag.to_string(), value.to_string()]
+                            }
+                            _ => vec![arg],
+                        })
+                        .collect();
+
                     let mut args = vec![
                         "-m".to_string(),
                         model_path,
@@ -2020,11 +2034,13 @@ impl ModelsRegistry {
                         self.defaults.host.clone(),
                         "--port".to_string(),
                         port.to_string(),
-                        "-c".to_string(),
-                        context_size.to_string(),
-                        "-ngl".to_string(),
-                        ngl.to_string(),
                     ];
+                    if !args_have_flag(&extra, CONTEXT_FLAGS) {
+                        args.extend(["-c".to_string(), context_size.to_string()]);
+                    }
+                    if !args_have_flag(&extra, NGL_FLAGS) {
+                        args.extend(["-ngl".to_string(), ngl.to_string()]);
+                    }
                     let effective_kind = entry.effective_kind();
                     if effective_kind == "embedding" || effective_kind == "reranker" {
                         // Reranker (cross-encoder) models are served through llama-server's
@@ -2327,6 +2343,7 @@ fn build_vllm_args(
 
 /// Flags that pin the serving context (llama.cpp and vLLM spellings).
 const CONTEXT_FLAGS: &[&str] = &["-c", "--ctx-size", "--max-model-len"];
+const NGL_FLAGS: &[&str] = &["-ngl", "--n-gpu-layers", "--gpu-layers"];
 
 /// True when `args` contains any of `names`, as `--flag value` or `--flag=value`.
 fn args_have_flag(args: &[String], names: &[&str]) -> bool {
@@ -2887,6 +2904,34 @@ mod tests {
         assert!(cfg.mtp);
         assert_eq!(cfg.kv_bytes_per_token, Some(64 * 4 * 256 * 2));
         assert!(cfg.context_auto);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn expand_operator_context_and_ngl_flags_appear_once() {
+        let dir = mtp_dir("expand-operator-flags");
+        write_mtp_gguf(&dir.join("qwen-mtp.gguf"));
+        let registry = mtp_test_registry(
+            &dir,
+            RegistryEntry {
+                alias: "qwen".to_string(),
+                file: "qwen-mtp.gguf".to_string(),
+                extra_args: ["--ctx-size=4096", "-ngl", "20"].map(String::from).to_vec(),
+                ..Default::default()
+            },
+        );
+
+        let models = registry.expand("llama.cpp", 24, None).unwrap();
+        let args = &models.get("qwen").unwrap().args;
+        let contexts = args
+            .iter()
+            .filter(|a| *a == "-c" || a.starts_with("--ctx-size"))
+            .count();
+        assert_eq!(contexts, 1, "{args:?}");
+        assert_eq!(crate::context::get_context_size(args), Some(4096));
+        assert_eq!(args.iter().filter(|a| *a == "-ngl").count(), 1, "{args:?}");
+        assert_eq!(crate::ngl::get_ngl(args), Some(20));
 
         std::fs::remove_dir_all(&dir).ok();
     }

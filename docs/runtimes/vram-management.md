@@ -57,7 +57,7 @@ Reductions are not persisted. See [Configuration](../getting-started/configurati
 
 ### Profile caching
 
-Known-good profiles are cached to `model-profiles.json`. Subsequent loads skip the fallback ladder entirely.
+Embedding and reranker profiles are cached to `model-profiles.json`. Chat models are planned afresh at every load.
 
 ## Memory-pressure eviction
 
@@ -78,7 +78,7 @@ memory_usage_threshold = 90
 | `fit.enabled` | Enable ModelFitPlanner | true |
 | `fit.vram_reserve_mb` | VRAM reserved for system | 512 |
 | `fit.max_attempts` | Max OOM fallback attempts | 5 |
-| `fit.cache_profiles` | Cache known-good profiles | true |
+| `fit.cache_profiles` | Cache embedding/reranker profiles | true |
 
 ## See also
 

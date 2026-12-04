@@ -851,11 +851,6 @@ pub async fn cmd_pull(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
 
     let config_path = resolve_config_toml_path();
 
-    // These will be written into the registry entry so the first load uses them.
-    let fit_context_size: Option<u32>;
-    let fit_ngl: Option<u32>;
-    let fit_extra_args: Vec<String>;
-
     {
         use crate::fit::{FitConfig, FitPlanner, HardwareSummary, ModelSummary};
 
@@ -919,7 +914,7 @@ pub async fn cmd_pull(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
         }
         if planner.total_plans() > 1 {
             println!(
-                "Fallback ladder: {} attempts configured (run with fit.enabled=true to use)",
+                "Fallback ladder: {} attempts configured (applied at load)",
                 planner.total_plans()
             );
         }
@@ -932,37 +927,6 @@ pub async fn cmd_pull(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
                 println!("  Attempt {}: {}", plan.attempt, plan);
             }
         }
-
-        // Capture the best-fit params so they're written into the registry entry.
-        fit_context_size = Some(initial.context_size);
-        fit_ngl = if initial.ngl < 999 {
-            Some(initial.ngl)
-        } else {
-            None
-        };
-        let mut extra = Vec::new();
-        if let Some(ref mode) = initial.split_mode {
-            extra.push("--split-mode".to_string());
-            extra.push(mode.clone());
-        }
-        if let Some(ref ts) = initial.tensor_split {
-            extra.push("--tensor-split".to_string());
-            extra.push(
-                ts.iter()
-                    .map(|v| format!("{v:.1}"))
-                    .collect::<Vec<_>>()
-                    .join(","),
-            );
-        }
-        if let Some(ref ct) = initial.cache_type_k {
-            extra.push("--cache-type-k".to_string());
-            extra.push(ct.clone());
-        }
-        if let Some(ref ct) = initial.cache_type_v {
-            extra.push("--cache-type-v".to_string());
-            extra.push(ct.clone());
-        }
-        fit_extra_args = extra;
     }
 
     println!();
@@ -1028,11 +992,6 @@ pub async fn cmd_pull(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
         existing.min_vram_gb = existing
             .min_vram_gb
             .or_else(|| Some(((selected.size as f64 / 1_000_000_000.0).ceil() as u32).max(1)));
-        existing.context_size = existing.context_size.or(fit_context_size);
-        existing.ngl = existing.ngl.or(fit_ngl);
-        if existing.extra_args.is_empty() {
-            existing.extra_args = fit_extra_args;
-        }
         existing.mtp = existing.mtp.or(pulled_mtp);
         let alias = existing.alias.clone();
         registry.write(&registry_path)?;
@@ -1048,20 +1007,7 @@ pub async fn cmd_pull(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
     let used_aliases: HashSet<String> = registry.models.iter().map(|e| e.alias.clone()).collect();
     let alias = dedupe_alias(&alias, &used_aliases);
 
-    let entry = RegistryEntry {
-        alias: alias.clone(),
-        file: file_ref,
-        display_name: Some(display_name_from_alias(&alias)),
-        kind: Some(kind.clone()),
-        enabled: true,
-        hf_repo: Some(repo.clone()),
-        min_vram_gb: Some(((selected.size as f64 / 1_000_000_000.0).ceil() as u32).max(1)),
-        context_size: fit_context_size,
-        ngl: fit_ngl,
-        extra_args: fit_extra_args,
-        mtp: pulled_mtp,
-        ..Default::default()
-    };
+    let entry = pulled_entry(&alias, &file_ref, &kind, &repo, selected.size, pulled_mtp);
     registry.models.push(entry);
 
     registry.write(&registry_path)?;
@@ -4540,5 +4486,40 @@ mod tests {
         let opts = parse_update_args(&args).expect("parse");
         assert_eq!(opts.target, "all");
         assert!(opts.yes && opts.connections == 4);
+    }
+}
+
+/// Registry entry for a freshly pulled GGUF. Context, `-ngl` and split are left
+/// out so they are decided from free VRAM at each load.
+fn pulled_entry(
+    alias: &str,
+    file: &str,
+    kind: &str,
+    repo: &str,
+    size_bytes: u64,
+    mtp: Option<bool>,
+) -> RegistryEntry {
+    RegistryEntry {
+        alias: alias.to_string(),
+        file: file.to_string(),
+        display_name: Some(display_name_from_alias(alias)),
+        kind: Some(kind.to_string()),
+        enabled: true,
+        hf_repo: Some(repo.to_string()),
+        min_vram_gb: Some(((size_bytes as f64 / 1_000_000_000.0).ceil() as u32).max(1)),
+        mtp,
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod pulled_entry_tests {
+    #[test]
+    fn pulled_models_are_not_pinned() {
+        let entry = super::pulled_entry("a", "a.gguf", "chat", "o/r", 5_000_000_000, Some(true));
+        assert_eq!(entry.context_size, None);
+        assert_eq!(entry.ngl, None);
+        assert!(entry.extra_args.is_empty());
+        assert_eq!(entry.mtp, Some(true));
     }
 }
