@@ -36,9 +36,14 @@ pub struct Config {
     /// Path to the token usage SQLite database
     #[serde(default)]
     pub database_path: Option<String>,
-    /// GPU VRAM in GB used to size default context windows per model (default: 12).
-    #[serde(default = "default_vram_gb")]
+    /// GPU VRAM in GB used to size default context windows per model.
+    /// Unset (`0`) means detect from `nvidia-smi`; [`Config::load`] resolves it
+    /// to a non-zero value.
+    #[serde(default)]
     pub vram_gb: u32,
+    /// The operator's `vram_gb`, if set. Overrides detected capacity in fit planning.
+    #[serde(skip)]
+    pub vram_override: Option<u32>,
     /// When true, pick `-ngl` at load from free VRAM + GGUF size (see `ngl` module).
     #[serde(default)]
     pub auto_ngl: bool,
@@ -264,8 +269,22 @@ fn default_backend() -> String {
     "llama.cpp".to_string()
 }
 
-fn default_vram_gb() -> u32 {
-    12
+/// VRAM assumed when `vram_gb` is unset and `nvidia-smi` is unavailable.
+const FALLBACK_VRAM_GB: u32 = 12;
+
+/// Resolve the configured `vram_gb` (`0` = auto) against the detected total
+/// across all GPUs. Returns `(effective, override)`.
+pub fn resolve_vram_gb(configured: u32, detected_total_mb: Option<u64>) -> (u32, Option<u32>) {
+    if configured > 0 {
+        return (configured, Some(configured));
+    }
+    let effective = match detected_total_mb {
+        Some(mb) if mb > 0 => {
+            u32::try_from((mb.saturating_add(512) / 1024).max(1)).unwrap_or(u32::MAX)
+        }
+        _ => FALLBACK_VRAM_GB,
+    };
+    (effective, None)
 }
 
 fn default_memory_warning_threshold() -> u8 {
@@ -327,6 +346,7 @@ impl Config {
             RuntimeError::ConfigError(format!("Failed to read config file '{path}': {e}"))
         })?;
         let mut config: Config = toml::from_str(&content)?;
+        config.resolve_vram();
         config.resolve_models(path)?;
         if config.models.is_empty() {
             return Err(RuntimeError::ConfigError(
@@ -335,6 +355,32 @@ impl Config {
             ));
         }
         Ok(config)
+    }
+
+    fn resolve_vram(&mut self) {
+        // A set value wins, so don't spawn nvidia-smi for it.
+        let detected = if self.vram_gb == 0 {
+            crate::gpu::total_vram_mb()
+        } else {
+            None
+        };
+        (self.vram_gb, self.vram_override) = resolve_vram_gb(self.vram_gb, detected);
+
+        if self.vram_override.is_some() {
+            tracing::info!(vram_gb = self.vram_gb, source = "config", "VRAM capacity");
+        } else if detected.is_some_and(|mb| mb > 0) {
+            tracing::info!(
+                vram_gb = self.vram_gb,
+                source = "nvidia-smi",
+                "VRAM capacity"
+            );
+        } else {
+            tracing::warn!(
+                vram_gb = self.vram_gb,
+                source = "fallback",
+                "nvidia-smi unavailable and vram_gb unset; assuming default VRAM capacity"
+            );
+        }
     }
 
     fn resolve_models(&mut self, config_path: &str) -> Result<(), RuntimeError> {
@@ -425,6 +471,30 @@ fn resolve_relative_to_config(config_path: &str, models_path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vram_is_detected_when_unset() {
+        assert_eq!(resolve_vram_gb(0, Some(49128)), (48, None));
+        assert_eq!(resolve_vram_gb(0, Some(12288)), (12, None));
+    }
+
+    #[test]
+    fn set_vram_overrides_detection() {
+        assert_eq!(resolve_vram_gb(8, Some(49128)), (8, Some(8)));
+    }
+
+    #[test]
+    fn vram_falls_back_to_12_without_detection() {
+        assert_eq!(resolve_vram_gb(0, None), (12, None));
+        assert_eq!(resolve_vram_gb(0, Some(0)), (12, None));
+    }
+
+    #[test]
+    fn unset_vram_gb_deserializes_to_auto() {
+        let cfg: Config = toml::from_str(r#"bind = "127.0.0.1:0""#).expect("parse");
+        assert_eq!(cfg.vram_gb, 0);
+        assert_eq!(cfg.vram_override, None);
+    }
 
     #[test]
     fn switch_strategy_defaults_to_unload_first() {

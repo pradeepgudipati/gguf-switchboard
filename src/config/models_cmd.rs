@@ -1269,7 +1269,8 @@ async fn cmd_pull_vllm(args: &[String]) -> Result<(), Box<dyn std::error::Error>
     // so what's printed here is what will actually be requested of vLLM.
     {
         use crate::fit::{HardwareSummary, VllmFitPlanner};
-        let hardware = HardwareSummary::probe(12);
+        let (vram_gb, vram_override) = vram_from_config(&config_path);
+        let hardware = HardwareSummary::probe_with_override(vram_gb, vram_override);
         println!("── Hardware Fit ──");
         if hardware.gpus.is_empty() {
             println!(
@@ -2515,6 +2516,20 @@ fn parse_connections(value: &str) -> Result<u16, &'static str> {
         return Err("models pull: --connections must be an integer from 1 to 16");
     }
     Ok(connections)
+}
+
+/// `(effective, override)` VRAM for CLI previews, read from `config.toml`
+/// without loading the model registry. A missing or unreadable file means auto.
+fn vram_from_config(config_path: &Path) -> (u32, Option<u32>) {
+    let configured = std::fs::read_to_string(config_path)
+        .ok()
+        .and_then(|raw| toml::from_str::<toml::Value>(&raw).ok())
+        .and_then(|config| config.get("vram_gb").and_then(toml::Value::as_integer))
+        .and_then(|gb| u32::try_from(gb).ok())
+        .unwrap_or(0);
+    // No detected total here: `probe` reads nvidia-smi itself and only uses the
+    // effective value when that fails.
+    super::resolve_vram_gb(configured, None)
 }
 
 fn client_address_from_config(config_path: &Path) -> Result<String, RuntimeError> {

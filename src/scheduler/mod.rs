@@ -1340,11 +1340,14 @@ impl SchedulerInner {
         // spawns; keep them off the async workers and account for them as "plan" time.
         let plan_started = Instant::now();
         let vram_gb = self.config.vram_gb;
-        let hardware = tokio::task::spawn_blocking(move || HardwareSummary::probe(vram_gb))
-            .await
-            .map_err(|e| {
-                RuntimeError::ModelLoadingFailed(format!("Hardware probe task failed: {e}"))
-            })?;
+        let vram_override = self.config.vram_override;
+        let hardware = tokio::task::spawn_blocking(move || {
+            HardwareSummary::probe_with_override(vram_gb, vram_override)
+        })
+        .await
+        .map_err(|e| {
+            RuntimeError::ModelLoadingFailed(format!("Hardware probe task failed: {e}"))
+        })?;
         let mut model = ModelSummary::from_file(
             &model_path,
             model_cfg.block_count,
@@ -1650,11 +1653,14 @@ impl SchedulerInner {
 
         let plan_started = Instant::now();
         let vram_gb = self.config.vram_gb;
-        let hardware = tokio::task::spawn_blocking(move || HardwareSummary::probe(vram_gb))
-            .await
-            .map_err(|e| {
-                RuntimeError::ModelLoadingFailed(format!("Hardware probe task failed: {e}"))
-            })?;
+        let vram_override = self.config.vram_override;
+        let hardware = tokio::task::spawn_blocking(move || {
+            HardwareSummary::probe_with_override(vram_gb, vram_override)
+        })
+        .await
+        .map_err(|e| {
+            RuntimeError::ModelLoadingFailed(format!("Hardware probe task failed: {e}"))
+        })?;
         metrics::record_phase(
             model_id,
             metrics::phase::PLAN,

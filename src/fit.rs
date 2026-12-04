@@ -125,6 +125,23 @@ impl HardwareSummary {
         }
     }
 
+    /// Probe, then apply the operator's `vram_gb` if they set one.
+    pub fn probe_with_override(vram_gb: u32, vram_override: Option<u32>) -> Self {
+        let mut hardware = Self::probe(vram_gb);
+        if let Some(gb) = vram_override {
+            hardware.apply_override(gb);
+        }
+        hardware
+    }
+
+    /// Replace total capacity with `gb`, keeping the VRAM already in use.
+    fn apply_override(&mut self, gb: u32) {
+        let used_mb = self.total_vram_mb.saturating_sub(self.free_vram_mb);
+        self.total_vram_mb = u64::from(gb) * 1024;
+        self.free_vram_mb = self.total_vram_mb.saturating_sub(used_mb);
+        self.hardware_fingerprint = compute_hardware_fingerprint(&self.gpus, self.total_vram_mb);
+    }
+
     /// Usable VRAM budget after subtracting the safety reserve.
     pub fn usable_vram_mb(&self, reserve_mb: u32) -> u64 {
         self.free_vram_mb.saturating_sub(u64::from(reserve_mb))
@@ -1121,6 +1138,16 @@ mod tests {
             system_ram_mb: 128_000,
             hardware_fingerprint: "2xRTX4090-49128".to_string(),
         }
+    }
+
+    #[test]
+    fn override_caps_capacity_and_keeps_used() {
+        let mut hw = dual_gpu_hardware();
+        let used = hw.total_vram_mb - hw.free_vram_mb;
+        hw.apply_override(16);
+        assert_eq!(hw.total_vram_mb, 16 * 1024);
+        assert_eq!(hw.free_vram_mb, (16 * 1024u64).saturating_sub(used));
+        assert!(hw.hardware_fingerprint.ends_with("-16384"));
     }
 
     fn small_model() -> ModelSummary {
