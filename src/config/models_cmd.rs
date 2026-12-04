@@ -345,7 +345,8 @@ async fn cmd_search_vllm(args: &[String]) -> Result<(), Box<dyn std::error::Erro
     // Showing every result with a FITS column beats silently dropping rows —
     // a query that finds nothing but full-precision repos should say so, not
     // look identical to a query that found nothing at all.
-    let hardware = crate::fit::HardwareSummary::probe(12);
+    let (vram_gb, vram_override) = vram_from_config(&resolve_config_toml_path());
+    let hardware = crate::fit::HardwareSummary::probe_with_override(vram_gb, vram_override);
     let fits = |size_bytes: u64| {
         crate::fit::hardware_can_possibly_serve(size_bytes / (1024 * 1024), &hardware, false)
     };
@@ -842,6 +843,8 @@ pub async fn cmd_pull(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
     let block_count = gguf_meta.block_count.and_then(|n| u32::try_from(n).ok());
     let max_context = gguf_meta.context_length.and_then(|n| u32::try_from(n).ok());
 
+    let config_path = resolve_config_toml_path();
+
     // These will be written into the registry entry so the first load uses them.
     let fit_context_size: Option<u32>;
     let fit_ngl: Option<u32>;
@@ -850,7 +853,8 @@ pub async fn cmd_pull(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
     {
         use crate::fit::{FitConfig, FitPlanner, HardwareSummary, ModelSummary};
 
-        let hardware = HardwareSummary::probe(12); // default vram_gb fallback
+        let (vram_gb, vram_override) = vram_from_config(&config_path);
+        let hardware = HardwareSummary::probe_with_override(vram_gb, vram_override);
         let model = ModelSummary::from_file(
             &model_path_str,
             block_count,
@@ -969,7 +973,6 @@ pub async fn cmd_pull(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
     // models.toml beside the download dir, then config.toml's `models_file`.
     // `ggs` is commonly run from a source checkout while the running server
     // reads /opt/gguf-switchboard.
-    let config_path = resolve_config_toml_path();
     let dest_dir_str = dest_dir.to_string_lossy().into_owned();
     let registry_path = resolve_vllm_registry_path(
         models_file.as_deref(),
@@ -3562,6 +3565,29 @@ fn dedupe_alias(alias: &str, used: &HashSet<String>) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn vram_from_config_reads_a_set_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "vram_gb = 8\n").unwrap();
+        assert_eq!(super::vram_from_config(&path), (8, Some(8)));
+    }
+
+    #[test]
+    fn vram_from_config_is_auto_when_unset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "bind = \"127.0.0.1:0\"\n").unwrap();
+        assert_eq!(super::vram_from_config(&path), (12, None));
+    }
+
+    #[test]
+    fn vram_from_config_is_auto_when_file_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("absent.toml");
+        assert_eq!(super::vram_from_config(&path), (12, None));
+    }
+
     use super::{
         ModelOption, QuantRecommendation, SearchAssessment, UpdateStatus, assess_repository,
         balanced_quant, chat_url_from_config, classify_gguf_update, complete_model_options,

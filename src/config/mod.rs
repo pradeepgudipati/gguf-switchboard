@@ -402,7 +402,8 @@ impl Config {
         if let Some(models_path) = models_file {
             let resolved = resolve_relative_to_config(config_path, &models_path);
             let registry = ModelsRegistry::load(&resolved)?;
-            let expanded = registry.expand(&self.default_backend, self.vram_gb)?;
+            let expanded =
+                registry.expand(&self.default_backend, self.vram_gb, self.vram_override)?;
             if !self.models.is_empty() {
                 tracing::warn!(
                     models_file = %resolved,
@@ -434,7 +435,7 @@ impl Config {
         let summary = crate::config::sync_registry_from_hf(&mut registry).await?;
         registry.write(models_path)?;
 
-        let expanded = registry.expand(&self.default_backend, self.vram_gb)?;
+        let expanded = registry.expand(&self.default_backend, self.vram_gb, self.vram_override)?;
         self.models = expanded;
         self.registry_json =
             serde_json::to_string_pretty(&registry.to_json_export()).map_err(|e| {

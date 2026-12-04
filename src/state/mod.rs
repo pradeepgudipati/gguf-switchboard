@@ -23,6 +23,7 @@ pub struct AppState {
     pub models_file: Option<String>,
     pub default_backend: String,
     pub vram_gb: u32,
+    pub vram_override: Option<u32>,
     pub models_rescan_interval_secs: u64,
     pub refresh_lock: AsyncMutex<()>,
     pub started_at: Instant,
@@ -41,6 +42,7 @@ impl AppState {
             models_file: config.models_file.clone(),
             default_backend: config.default_backend.clone(),
             vram_gb: config.vram_gb,
+            vram_override: config.vram_override,
             models_rescan_interval_secs: config.models_rescan_interval_secs,
             refresh_lock: AsyncMutex::new(()),
             scheduler,
@@ -68,9 +70,17 @@ impl AppState {
             None,
             &self.default_backend,
             self.vram_gb,
+            self.vram_override,
         )?;
 
-        match enrich_registry_file(models_file, &self.default_backend, self.vram_gb).await {
+        match enrich_registry_file(
+            models_file,
+            &self.default_backend,
+            self.vram_gb,
+            self.vram_override,
+        )
+        .await
+        {
             Ok((models, registry_json, summary)) => {
                 info!(
                     matched = summary.matched,
@@ -153,11 +163,12 @@ async fn enrich_registry_file(
     models_file: &str,
     default_backend: &str,
     vram_gb: u32,
+    vram_override: Option<u32>,
 ) -> Result<(HashMap<String, ModelConfig>, String, SyncSummary), RuntimeError> {
     let mut registry = ModelsRegistry::load(models_file)?;
     let summary = sync_registry_from_hf(&mut registry).await?;
     registry.write(models_file)?;
-    let models = registry.expand(default_backend, vram_gb)?;
+    let models = registry.expand(default_backend, vram_gb, vram_override)?;
     let registry_json = serde_json::to_string_pretty(&registry.to_json_export())
         .map_err(|e| RuntimeError::ConfigError(format!("Failed to serialize models JSON: {e}")))?;
     Ok((models, registry_json, summary))

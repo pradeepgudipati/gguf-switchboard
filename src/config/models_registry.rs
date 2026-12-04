@@ -1656,6 +1656,7 @@ impl ModelsRegistry {
         merge_from: Option<&Self>,
         fallback_backend: &str,
         vram_gb: u32,
+        vram_override: Option<u32>,
     ) -> Result<RescanResult, RuntimeError> {
         let previous_aliases: HashSet<String> = merge_from
             .map(|existing| existing.models.iter().map(|e| e.alias.clone()).collect())
@@ -1683,7 +1684,7 @@ impl ModelsRegistry {
         };
 
         let registry = Self::discover_with_merge(&dirs_str, merge_from)?;
-        let models = registry.expand(fallback_backend, vram_gb)?;
+        let models = registry.expand(fallback_backend, vram_gb, vram_override)?;
         let registry_json =
             serde_json::to_string_pretty(&registry.to_json_export()).map_err(|e| {
                 RuntimeError::ConfigError(format!("Failed to serialize models JSON: {e}"))
@@ -1714,6 +1715,7 @@ impl ModelsRegistry {
         override_dirs: Option<&str>,
         fallback_backend: &str,
         vram_gb: u32,
+        vram_override: Option<u32>,
     ) -> Result<RescanResult, RuntimeError> {
         let merge_from = if Path::new(models_file).is_file() {
             Some(Self::load(models_file)?)
@@ -1725,6 +1727,7 @@ impl ModelsRegistry {
             merge_from.as_ref(),
             fallback_backend,
             vram_gb,
+            vram_override,
         )?;
         result.registry.write(models_file)?;
         Ok(result)
@@ -1735,6 +1738,7 @@ impl ModelsRegistry {
         &self,
         fallback_backend: &str,
         vram_gb: u32,
+        vram_override: Option<u32>,
     ) -> Result<HashMap<String, ModelConfig>, RuntimeError> {
         let models_dirs = resolve_models_dirs_with_fallback(&self.defaults.models_dir)?;
 
@@ -1886,7 +1890,8 @@ impl ModelsRegistry {
         // capacity, no KV cache/context math) — the real per-load fit ladders
         // (FitPlanner / VllmFitPlanner) still run and can further reduce
         // context; this only catches "no context size could ever make this work".
-        let hardware_summary = crate::fit::HardwareSummary::probe(vram_gb);
+        let hardware_summary =
+            crate::fit::HardwareSummary::probe_with_override(vram_gb, vram_override);
 
         let mut models = HashMap::new();
         for entry in &entries {
@@ -2792,7 +2797,7 @@ mod tests {
             ],
         };
 
-        let models = registry.expand("llama.cpp", 12).unwrap();
+        let models = registry.expand("llama.cpp", 12, None).unwrap();
         assert!(models.contains_key("good"));
         assert!(!models.contains_key("bad"));
 
@@ -2953,7 +2958,7 @@ mod tests {
             }],
         };
 
-        let models = registry.expand("llama.cpp", 12).unwrap();
+        let models = registry.expand("llama.cpp", 12, None).unwrap();
         let cfg = models.get("test").unwrap();
         assert_eq!(cfg.display_name, "Test Model");
         assert!(cfg.args.contains(&"-m".to_string()));
@@ -2990,7 +2995,7 @@ mod tests {
             }],
         };
 
-        let models = registry.expand("llama.cpp", 12).unwrap();
+        let models = registry.expand("llama.cpp", 12, None).unwrap();
         let cfg = models.get("test").unwrap();
         assert!(cfg.ngl_pinned);
         assert!(cfg.args.windows(2).any(|w| w[0] == "-ngl" && w[1] == "24"));
@@ -3032,7 +3037,7 @@ mod tests {
             ],
         };
 
-        let models = registry.expand("llama.cpp", 12).unwrap();
+        let models = registry.expand("llama.cpp", 12, None).unwrap();
         let embed_cfg = models.get("nomic-embed-text-v1.5").unwrap();
         assert!(
             embed_cfg.args.contains(&"--embeddings".to_string()),
@@ -3104,7 +3109,7 @@ mod tests {
             }],
         };
 
-        let models = registry.expand("llama.cpp", 12).unwrap();
+        let models = registry.expand("llama.cpp", 12, None).unwrap();
         let rerank_cfg = models.get("bge-reranker-v2-m3").unwrap();
         assert!(
             rerank_cfg.args.contains(&"--embeddings".to_string()),
@@ -3290,7 +3295,7 @@ mod tests {
             }],
         };
 
-        let models = registry.expand("llama.cpp", 12).unwrap();
+        let models = registry.expand("llama.cpp", 12, None).unwrap();
         let cfg = models.get("qwen3-embed").unwrap();
         let b_count = cfg.args.iter().filter(|a| *a == "-b").count();
         let ub_count = cfg.args.iter().filter(|a| *a == "-ub").count();
@@ -3342,7 +3347,7 @@ mod tests {
             }],
         };
 
-        let models = registry.expand("llama.cpp", 0).unwrap();
+        let models = registry.expand("llama.cpp", 0, None).unwrap();
         let cfg = models.get("meta-llama-3.1-8b").unwrap();
         assert!(
             cfg.args
@@ -3383,7 +3388,7 @@ mod tests {
             }],
         };
 
-        let models = registry.expand("llama.cpp", 0).unwrap();
+        let models = registry.expand("llama.cpp", 0, None).unwrap();
         let cfg = models.get("meta-llama-3.1-8b").unwrap();
         assert!(cfg.args.contains(&"--jinja".to_string()));
         assert!(!cfg.args.iter().any(|a| a == "--chat-template"));
@@ -3423,7 +3428,7 @@ mod tests {
             }],
         };
 
-        let models = registry.expand("llama.cpp", 0).unwrap();
+        let models = registry.expand("llama.cpp", 0, None).unwrap();
         let cfg = models.get("meta-llama-3.1-8b").unwrap();
         assert!(
             cfg.args.windows(2).any(|w| {
@@ -3477,6 +3482,42 @@ mod tests {
     }
 
     #[test]
+    fn expand_fit_gate_honours_vram_override() {
+        let dir = std::env::temp_dir().join("gguf-switchboard-override-gate-test");
+        let weights_dir = dir.join("Some__Model");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&weights_dir).unwrap();
+        // Sparse 2 GiB file: only its length matters to the gate.
+        std::fs::File::create(weights_dir.join("model.safetensors"))
+            .unwrap()
+            .set_len(2 * 1024 * 1024 * 1024)
+            .unwrap();
+
+        let registry = ModelsRegistry {
+            version: 1,
+            defaults: RegistryDefaults {
+                models_dir: dir.to_string_lossy().into_owned(),
+                ..RegistryDefaults::default()
+            },
+            auto_discover: false,
+            models: vec![RegistryEntry {
+                alias: "big".to_string(),
+                enabled: true,
+                vllm_file: Some(weights_dir.to_string_lossy().into_owned()),
+                ..Default::default()
+            }],
+        };
+
+        let models = registry.expand("llama.cpp", 12, Some(1)).unwrap();
+        assert!(
+            !models.contains_key("big"),
+            "2 GiB must not pass a 1 GB cap"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn expand_errors_when_no_model_directories_found() {
         let registry = ModelsRegistry {
             version: 1,
@@ -3488,7 +3529,10 @@ mod tests {
             models: Vec::new(),
         };
 
-        let err = registry.expand("llama.cpp", 12).unwrap_err().to_string();
+        let err = registry
+            .expand("llama.cpp", 12, None)
+            .unwrap_err()
+            .to_string();
         assert!(
             err.contains("No model directories found"),
             "unexpected error: {err}"
@@ -3524,7 +3568,7 @@ mod tests {
             }],
         };
 
-        let models = registry.expand("llama.cpp", 12).unwrap();
+        let models = registry.expand("llama.cpp", 12, None).unwrap();
         assert_eq!(models.len(), 1);
         assert!(models.contains_key("meta-llama-3.1-8b"));
 
@@ -3584,7 +3628,7 @@ mod tests {
                 .all(|entry| Path::new(&entry.file).is_absolute())
         );
 
-        let expanded = registry.expand("llama.cpp", 12).unwrap();
+        let expanded = registry.expand("llama.cpp", 12, None).unwrap();
         assert_eq!(expanded.len(), 2);
 
         std::fs::remove_dir_all(&root).ok();
@@ -3621,7 +3665,7 @@ mod tests {
             }],
         };
 
-        let models = registry.expand("llama.cpp", 12).unwrap();
+        let models = registry.expand("llama.cpp", 12, None).unwrap();
         assert_eq!(models.len(), 2);
         assert!(models.contains_key("listed"));
         assert!(models.contains_key("extra-model"));
@@ -3945,6 +3989,7 @@ mod tests {
             Some(&existing),
             "llama.cpp",
             12,
+            None,
         )
         .unwrap();
 

@@ -570,6 +570,7 @@ fn run_discover_models(args: &[String]) -> Result<(), Box<dyn std::error::Error>
         merge_registry.as_ref(),
         "llama.cpp",
         12,
+        None,
     )?;
     result.registry.write(&output)?;
 

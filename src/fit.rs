@@ -694,11 +694,19 @@ fn build_vllm_fallback_ladder(
     // claim. Derived from how much is actually free right now, minus the
     // configured reserve, expressed as a fraction of total — capped to a
     // sane [0.5, 0.95] band so we neither starve vLLM nor overcommit.
+    // vLLM applies the fraction to each physical card, so the denominator is
+    // the physical sum, not a `vram_gb`-overridden total. The 0.5 floor limits
+    // how low such a cap can go: below half the physical VRAM it has no effect.
+    let physical_mb = if hardware.gpus.is_empty() {
+        hardware.total_vram_mb
+    } else {
+        hardware.gpus.iter().map(|g| g.total_mb).sum()
+    };
     let gpu_memory_utilization = pinned_gpu_memory_utilization.unwrap_or_else(|| {
-        if hardware.total_vram_mb == 0 {
+        if physical_mb == 0 {
             0.9
         } else {
-            (usable as f32 / hardware.total_vram_mb as f32).clamp(0.5, 0.95)
+            (usable as f32 / physical_mb as f32).clamp(0.5, 0.95)
         }
     });
 
@@ -1148,6 +1156,21 @@ mod tests {
         assert_eq!(hw.total_vram_mb, 16 * 1024);
         assert_eq!(hw.free_vram_mb, (16 * 1024u64).saturating_sub(used));
         assert!(hw.hardware_fingerprint.ends_with("-16384"));
+    }
+
+    #[test]
+    fn vllm_utilization_is_a_fraction_of_physical_vram_under_override() {
+        let mut hw = dual_gpu_hardware();
+        hw.apply_override(32);
+        let usable = hw.usable_vram_mb(FitConfig::default().vram_reserve_mb);
+        let planner = VllmFitPlanner::new(&hw, 8000, 8192, None, None, &FitConfig::default());
+        // vLLM applies the fraction to each physical card, so the claim over
+        // all cards must stay within the capped budget.
+        let claimed_mb = f64::from(planner.current_plan().gpu_memory_utilization) * 49128.0;
+        assert!(
+            claimed_mb <= usable as f64 + 1.0,
+            "claimed {claimed_mb} MB exceeds capped budget {usable} MB"
+        );
     }
 
     fn small_model() -> ModelSummary {
