@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
-# Idempotent CUDA build + install of llama.cpp's llama-server into PREFIX.
+# Idempotent CUDA (or CPU fallback) build + install of llama.cpp's llama-server
+# into PREFIX. On hosts without an NVIDIA CUDA toolchain (no nvcc/nvidia-smi,
+# e.g. Intel-only NUCs) it builds a CPU-only binary instead of aborting.
 # Restarts gguf-switchboard when the systemd unit exists; otherwise ignores it.
 #
 # Usage (as your normal user — script sudo's only where needed):
 #   ./scripts/update-llama-cpp.sh
 #
 # Env overrides:
+#   LLAMA_CUDA=auto|ON|OFF  Backend to build (default auto: ON when nvcc +
+#                            nvidia-smi are present, else OFF for CPU-only)
 #   LLAMA_DIR   Source tree (default: $HOME/llama.cpp standalone; deploy.sh uses /opt/llama.cpp)
 #   PREFIX      Install prefix (default: /usr/local)
 #   SERVICE     systemd unit name (default: gguf-switchboard)
@@ -39,6 +43,27 @@ SERVICE="${SERVICE:-gguf-switchboard}"
 INSTALLED_BIN="${PREFIX}/bin/llama-server"
 RELEASE_MARKER="${LLAMA_RELEASE_MARKER:-${PREFIX}/share/gguf-switchboard/llama-cpp-release}"
 LLAMA_RELEASE_CHANNEL="${LLAMA_RELEASE_CHANNEL:-stable}"
+LLAMA_CUDA="${LLAMA_CUDA:-auto}"
+case "$LLAMA_CUDA" in
+  auto)
+    if command -v nvcc >/dev/null 2>&1 && command -v nvidia-smi >/dev/null 2>&1; then
+      LLAMA_CUDA="ON"
+    else
+      LLAMA_CUDA="OFF"
+    fi
+    ;;
+  ON|OFF|1|0) ;;
+  *)
+    echo "ERROR: LLAMA_CUDA must be 'auto', 'ON', or 'OFF'." >&2
+    exit 2
+    ;;
+esac
+# Normalize 1/0 to ON/OFF for the cmake flag.
+if [[ "$LLAMA_CUDA" == "1" ]]; then LLAMA_CUDA="ON"; fi
+if [[ "$LLAMA_CUDA" == "0" ]]; then LLAMA_CUDA="OFF"; fi
+if [[ "$LLAMA_CUDA" == "OFF" ]]; then
+  echo "==> No CUDA toolchain detected (or LLAMA_CUDA=OFF); building CPU-only llama-server."
+fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=runtime-update-lib.sh
 source "$SCRIPT_DIR/runtime-update-lib.sh"
@@ -107,8 +132,14 @@ if [[ "${#candidates[@]}" -gt 0 ]]; then
 fi
 
 runtime_ready=false
-if [[ -x "$INSTALLED_BIN" ]] && "$INSTALLED_BIN" --list-devices >/dev/null 2>&1; then
-  runtime_ready=true
+if [[ -x "$INSTALLED_BIN" ]] && "$INSTALLED_BIN" --version >/dev/null 2>&1; then
+  if [[ "$LLAMA_CUDA" == "ON" ]]; then
+    if "$INSTALLED_BIN" --list-devices >/dev/null 2>&1; then
+      runtime_ready=true
+    fi
+  else
+    runtime_ready=true
+  fi
 fi
 
 installed_release=""
@@ -181,15 +212,23 @@ if [[ -n "$(git status --porcelain)" ]]; then
   echo "    Stashed. (Recover: git stash show --name-only ${LLAMA_STASH_REF:-stash@{0}} / git stash pop)"
 fi
 
-echo "==> Checking CUDA toolchain"
-need nvcc
-need nvidia-smi
-need cmake
-need nproc
-need readelf
-need ldd
-nvcc --version
-nvidia-smi
+if [[ "$LLAMA_CUDA" == "ON" ]]; then
+  echo "==> Checking CUDA toolchain"
+  need nvcc
+  need nvidia-smi
+  need cmake
+  need nproc
+  need readelf
+  need ldd
+  nvcc --version
+  nvidia-smi
+else
+  echo "==> Checking CPU build toolchain"
+  need cmake
+  need nproc
+  need readelf
+  need ldd
+fi
 
 # ccache turns tag-to-tag llama.cpp rebuilds from from-scratch into
 # incremental (only changed translation units recompile). deploy.sh installs
@@ -253,9 +292,9 @@ for idx in "${!candidates[@]}"; do
       sudo rm -rf build
     fi
   fi
-  echo "==> Configuring CUDA build ($candidate)"
+  echo "==> Configuring build (CUDA=${LLAMA_CUDA}, $candidate)"
   if ! cmake -B build \
-    -DGGML_CUDA=ON \
+    -DGGML_CUDA="${LLAMA_CUDA}" \
     -DCMAKE_BUILD_TYPE=Release \
     -DLLAMA_BUILD_UI="${LLAMA_BUILD_UI:-OFF}" \
     -DLLAMA_USE_PREBUILT_UI="${LLAMA_USE_PREBUILT_UI:-OFF}"; then
@@ -276,11 +315,20 @@ for idx in "${!candidates[@]}"; do
     echo "==> Restoring build/ ownership to ${SUDO_USER} (script was run via sudo)..."
     chown -R "$SUDO_USER" build
   fi
-  echo "==> Verifying CUDA backend (build tree, $candidate)"
-  if ! ./build/bin/llama-server --list-devices >/dev/null 2>&1; then
-    echo "WARNING: llama.cpp $candidate built but CUDA verification failed; trying previous release..." >&2
-    failed_candidates+=("$candidate")
-    continue
+  if [[ "$LLAMA_CUDA" == "ON" ]]; then
+    echo "==> Verifying CUDA backend (build tree, $candidate)"
+    if ! ./build/bin/llama-server --list-devices >/dev/null 2>&1; then
+      echo "WARNING: llama.cpp $candidate built but CUDA verification failed; trying previous release..." >&2
+      failed_candidates+=("$candidate")
+      continue
+    fi
+  else
+    echo "==> Verifying CPU backend (build tree, $candidate)"
+    if ! ./build/bin/llama-server --version >/dev/null 2>&1; then
+      echo "WARNING: llama.cpp $candidate built but version check failed; trying previous release..." >&2
+      failed_candidates+=("$candidate")
+      continue
+    fi
   fi
   built_release="$candidate"
   break
@@ -340,8 +388,13 @@ if ldd "$INSTALLED_BIN" | grep -F "${LLAMA_DIR}/build"; then
   exit 1
 fi
 
-echo "==> Verifying installed CUDA backend"
-"$INSTALLED_BIN" --list-devices
+if [[ "$LLAMA_CUDA" == "ON" ]]; then
+  echo "==> Verifying installed CUDA backend"
+  "$INSTALLED_BIN" --list-devices
+else
+  echo "==> Verifying installed CPU backend"
+  "$INSTALLED_BIN" --version
+fi
 
 marker_tmp="$(mktemp)"
 printf '%s\n' "$built_release" >"$marker_tmp"
@@ -359,4 +412,8 @@ elif [[ "${service_was_active}" -eq 1 ]]; then
 fi
 
 echo
-echo "DONE: ${INSTALLED_BIN} refreshed (CUDA) at $built_release"
+if [[ "$LLAMA_CUDA" == "ON" ]]; then
+  echo "DONE: ${INSTALLED_BIN} refreshed (CUDA) at $built_release"
+else
+  echo "DONE: ${INSTALLED_BIN} refreshed (CPU) at $built_release"
+fi

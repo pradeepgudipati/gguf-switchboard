@@ -313,7 +313,7 @@ ggs logs --tail 250
 
 | Symptom | Likely fix |
 |---------|------------|
-| llama.cpp setup fails | Confirm `nvcc`, the NVIDIA driver, and CUDA toolkit are usable; rerun `./deploy.sh` after correcting the toolchain |
+| llama.cpp setup fails | On NVIDIA/CUDA hosts confirm `nvcc`, the NVIDIA driver, and CUDA toolkit are usable; on Intel-only hosts (no NVIDIA, e.g. NUC) the installer now builds CPU-only automatically (`LLAMA_CUDA=auto`). Force with `LLAMA_CUDA=OFF ./deploy.sh --skip-vllm` or `LLAMA_CUDA=ON` to require CUDA; rerun `./deploy.sh` after correcting the toolchain |
 | vLLM setup fails | Review the `uv sync` error for Python, wheel, glibc, CUDA, or platform incompatibility; rerun `./deploy.sh` after correcting it |
 | Service unhealthy / no models | Pull either a GGUF or Safetensors model, then rerun deploy |
 | First install has no models | Not fatal. The installer leaves the service stopped and prints both model-pull paths |

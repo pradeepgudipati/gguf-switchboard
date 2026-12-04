@@ -44,6 +44,7 @@ BIN="/usr/local/bin/gguf-switchboard"
 GGS_SHIM="/usr/local/bin/ggs"
 LLAMA_SERVER="/usr/local/bin/llama-server"
 LLAMA_RELEASE_CHANNEL="${LLAMA_RELEASE_CHANNEL:-stable}"
+LLAMA_CUDA="${LLAMA_CUDA:-auto}"
 VLLM_RELEASE_CHANNEL="${VLLM_RELEASE_CHANNEL:-stable}"
 SERVICE_FILE="/etc/systemd/system/gguf-switchboard.service"
 ETC_DIR="/etc/gguf-switchboard"
@@ -1709,7 +1710,7 @@ fi
 if [[ "$SKIP_LLAMA_CPP" != "true" ]]; then
     reinstall_llama_source
     ensure_llama_source_dir
-    echo "==> Checking CUDA llama.cpp release..."
+    echo "==> Checking llama.cpp release (CUDA=${LLAMA_CUDA:-auto})..."
     # A prior `sudo cmake --build` in the llama.cpp tree leaves a root-owned
     # build/ dir that dies with `rm: ... Permission denied`. update-llama-cpp.sh
     # self-heals this, but pre-clean here too so an older checked-out copy
@@ -1728,6 +1729,7 @@ if [[ "$SKIP_LLAMA_CPP" != "true" ]]; then
     [[ "$SKIP_PULL" == "true" ]] && llama_skip_pull=1
     LLAMA_DEPLOY_LOG="$(mktemp)"
     if SKIP_SERVICE=1 SKIP_PULL="$llama_skip_pull" LLAMA_RELEASE_CHANNEL="$LLAMA_RELEASE_CHANNEL" \
+        LLAMA_CUDA="$LLAMA_CUDA" \
         LLAMA_DIR="$LLAMA_DIR" FORCE_REBUILD="${FORCE_REBUILD:-$LLAMA_FORCE_REBUILD}" \
         "$SOURCE_DIR/scripts/update-llama-cpp.sh" 2>&1 | tee "$LLAMA_DEPLOY_LOG"; then
         if grep -q 'already current' "$LLAMA_DEPLOY_LOG"; then
