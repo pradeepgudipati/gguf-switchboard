@@ -161,9 +161,16 @@ pub fn suggest_ngl(input: AutoNglInput) -> u32 {
     ngl
 }
 
-/// Resolve free VRAM: live nvidia-smi, else `vram_gb * 1024`.
-pub fn resolve_free_vram_mb(vram_gb: u32) -> u64 {
-    crate::gpu::free_vram_mb().unwrap_or_else(|| u64::from(vram_gb.max(1)).saturating_mul(1024))
+/// Resolve free VRAM: live nvidia-smi (never above an operator's `vram_gb`),
+/// else `vram_gb * 1024`.
+pub fn resolve_free_vram_mb(vram_gb: u32, vram_override: Option<u32>) -> u64 {
+    let free = crate::gpu::free_vram_mb()
+        .unwrap_or_else(|| u64::from(vram_gb.max(1)).saturating_mul(1024));
+    capped_free_mb(free, vram_override)
+}
+
+fn capped_free_mb(free_mb: u64, vram_override: Option<u32>) -> u64 {
+    vram_override.map_or(free_mb, |gb| free_mb.min(u64::from(gb) * 1024))
 }
 
 /// Build auto_ngl input for a model file and apply `suggest_ngl`, logging the choice.
@@ -171,11 +178,12 @@ pub fn compute_auto_ngl(
     model_id: &str,
     model_path: &str,
     vram_gb: u32,
+    vram_override: Option<u32>,
     block_count: Option<u32>,
 ) -> Option<u32> {
     let meta = std::fs::metadata(model_path).ok()?;
     let file_size_mb = meta.len() / (1024 * 1024);
-    let free_vram_mb = resolve_free_vram_mb(vram_gb);
+    let free_vram_mb = resolve_free_vram_mb(vram_gb, vram_override);
     let available_ram_mb = memory::check_memory().map(|s| s.available_mb);
 
     let input = AutoNglInput {
@@ -309,5 +317,15 @@ mod tests {
         assert_eq!(get_cache_type_v(&args), Some("f16"));
         let updated = with_cache_type_v(&args, "q4_0");
         assert_eq!(get_cache_type_v(&updated), Some("q4_0"));
+    }
+}
+
+#[cfg(test)]
+mod override_cap_tests {
+    #[test]
+    fn vram_override_caps_free_memory() {
+        assert_eq!(super::capped_free_mb(24000, Some(8)), 8192);
+        assert_eq!(super::capped_free_mb(4000, Some(8)), 4000);
+        assert_eq!(super::capped_free_mb(24000, None), 24000);
     }
 }

@@ -52,7 +52,11 @@ pub fn is_mtp_rejection(message: &str, stderr: &str) -> bool {
     }
     haystack.lines().any(|line| {
         (line.contains("error") || line.contains("failed") || line.contains("unknown"))
-            && (line.contains("mtp") || line.contains("--spec-"))
+            // Model paths often contain "mtp"; they say nothing about the flags.
+            && line
+                .split_whitespace()
+                .filter(|word| !word.contains(".gguf"))
+                .any(|word| word.contains("mtp") || word.contains("--spec-"))
     })
 }
 
@@ -236,6 +240,21 @@ mod mtp_rejection_tests {
         assert!(!is_mtp_rejection(
             "exit",
             "common_speculative_init_result: creating MTP draft context"
+        ));
+    }
+}
+
+#[cfg(test)]
+mod mtp_filename_tests {
+    #[test]
+    fn a_model_filename_containing_mtp_is_not_a_rejection() {
+        assert!(!super::is_mtp_rejection(
+            "error: failed to load model '/m/Qwen-MTP-Q6.gguf'",
+            ""
+        ));
+        assert!(super::is_mtp_rejection(
+            "error: unknown argument: --spec-type",
+            ""
         ));
     }
 }

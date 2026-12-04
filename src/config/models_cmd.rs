@@ -84,7 +84,7 @@ pub async fn cmd_search(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let total_ram_mb = crate::memory::check_memory()
         .map(|stats| stats.total_mb)
         .unwrap_or(0);
-    let total_vram_mb = crate::gpu::total_vram_mb().unwrap_or(0);
+    let total_vram_mb = configured_vram_mb();
     let capacity_bytes = total_ram_mb
         .saturating_add(total_vram_mb)
         .saturating_mul(1024 * 1024);
@@ -780,7 +780,7 @@ pub async fn cmd_pull(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
                     .ok_or("models pull: could not detect system RAM for --quant auto")?
                     .total_mb;
                 total_ram_mb
-                    .saturating_add(crate::gpu::total_vram_mb().unwrap_or(0))
+                    .saturating_add(configured_vram_mb())
                     .saturating_mul(1024 * 1024)
             } else {
                 0
@@ -4486,6 +4486,19 @@ mod tests {
         let opts = parse_update_args(&args).expect("parse");
         assert_eq!(opts.target, "all");
         assert!(opts.yes && opts.connections == 4);
+    }
+}
+
+/// `(vram_gb, override)` from the config the CLI would use.
+pub fn configured_vram() -> (u32, Option<u32>) {
+    vram_from_config(&resolve_config_toml_path())
+}
+
+/// VRAM the CLI should plan with: the operator's `vram_gb`, else all GPUs.
+fn configured_vram_mb() -> u64 {
+    match configured_vram().1 {
+        Some(gb) => u64::from(gb) * 1024,
+        None => crate::gpu::total_vram_mb().unwrap_or(0),
     }
 }
 

@@ -427,13 +427,18 @@ impl FitPlanner {
             args = with_flag(&args, "--tensor-split", &ts_str);
         }
 
-        // KV cache type (k)
-        if let Some(ref ct) = plan.cache_type_k {
+        // KV cache type (k); one the operator set stays.
+        let has = |names: [&str; 2]| base_args.iter().any(|a| names.contains(&a.as_str()));
+        if let Some(ref ct) = plan.cache_type_k
+            && !has(["--cache-type-k", "-ctk"])
+        {
             args = with_flag(&args, "--cache-type-k", ct);
         }
 
         // KV cache type (v)
-        if let Some(ref ct) = plan.cache_type_v {
+        if let Some(ref ct) = plan.cache_type_v
+            && !has(["--cache-type-v", "-ctv"])
+        {
             args = with_flag(&args, "--cache-type-v", ct);
         }
 
@@ -469,6 +474,8 @@ pub fn strip_mtp_args(args: &[String]) -> Vec<String> {
 /// Memory held back for the MTP draft context and its buffers.
 const MTP_RESERVE_MB: u64 = 1536;
 const CONTEXT_STEP: u64 = 4096;
+/// Ceiling for auto-sized context when the GGUF states no maximum.
+const UNKNOWN_CONTEXT_CAP: u32 = 131_072;
 
 fn total_reserve_mb(hw: &HardwareSummary, config: &FitConfig) -> u32 {
     config.vram_reserve_mb * hw.gpus.len().max(1) as u32
@@ -481,11 +488,16 @@ fn minimum_context(model: &ModelSummary, config: &FitConfig) -> u32 {
         .max(model.context_floor.unwrap_or(0))
 }
 
-/// GPU layers that fit in `usable` MB (999 = all).
-fn layers_that_fit(model: &ModelSummary, usable: u64) -> u32 {
+/// GPU layers that fit in `usable` MB (999 = all). When offloading, each layer
+/// on the GPU also brings its share of the KV cache for `context`.
+fn layers_that_fit(model: &ModelSummary, usable: u64, context: u32) -> u32 {
     match model.block_count {
         Some(layers) if model.file_size_mb > usable => {
-            let n = u64::from(layers).saturating_mul(usable) / model.file_size_mb.max(1);
+            let kv_mb = model
+                .kv_bytes_per_token
+                .map_or(0, |b| u64::from(context).saturating_mul(b) / (1024 * 1024));
+            let n = u64::from(layers).saturating_mul(usable)
+                / model.file_size_mb.saturating_add(kv_mb).max(1);
             u32::try_from(n).unwrap_or(layers).min(layers)
         }
         _ => 999,
@@ -505,7 +517,10 @@ fn planned_load(
     let ngl = if model.ngl_pinned {
         model.pinned_ngl.unwrap_or(999)
     } else {
-        layers_that_fit(model, usable)
+        let context = model
+            .requested_context
+            .max(model.context_floor.unwrap_or(0));
+        layers_that_fit(model, usable, context)
     };
 
     let floor = minimum_context(model, config);
@@ -515,11 +530,14 @@ fn planned_load(
             let headroom = usable.saturating_sub(model.file_size_mb + reserve);
             let tokens = headroom.saturating_mul(1024 * 1024) / bytes;
             let tokens = tokens / CONTEXT_STEP * CONTEXT_STEP;
-            let cap = model.max_context_from_gguf.unwrap_or(u32::MAX);
+            let cap = model.max_context_from_gguf.unwrap_or(UNKNOWN_CONTEXT_CAP);
             u32::try_from(tokens)
                 .unwrap_or(u32::MAX)
                 .min(cap)
-                .max(floor)
+                // The default minimum never exceeds the model's own maximum;
+                // an operator's `ctx` floor is still honoured.
+                .max(floor.min(cap))
+                .max(model.context_floor.unwrap_or(0))
         }
         _ => model
             .requested_context
@@ -550,7 +568,7 @@ fn build_level_ladder(
     // Level 3 also moves layers to CPU, but only when the weights do not fit.
     let last_ngl = if model.file_size_mb > usable && model.block_count.is_some() {
         let layers = model.block_count.unwrap_or(1).max(1);
-        let fits = layers_that_fit(model, usable);
+        let fits = layers_that_fit(model, usable, floor);
         (ngl.min(layers).min(fits) * 3 / 4).max(1)
     } else {
         ngl
@@ -583,6 +601,12 @@ fn build_level_ladder(
             && ngl >= model.block_count.unwrap_or(u32::MAX).min(999)
             && estimated_need_mb(model, context_size, kv.is_some(), mtp)
                 .is_some_and(|need| need > hardware.free_vram_mb);
+        let repeats_previous = plans.last().is_some_and(|p: &FitPlan| {
+            p.context_size == context_size && p.ngl == ngl && p.cache_type_k == kv && p.mtp == mtp
+        });
+        if repeats_previous {
+            continue;
+        }
         if level < 3 && too_big {
             debug!(
                 level,
@@ -892,6 +916,14 @@ fn build_vllm_fallback_ladder(
     } else {
         hardware.gpus.iter().map(|g| g.total_mb).sum()
     };
+    if let Some(pinned) = pinned_gpu_memory_utilization
+        && hardware.total_vram_mb < physical_mb
+    {
+        tracing::warn!(
+            pinned,
+            "pinned gpu_memory_utilization is used as written; the vram_gb cap does not apply to it"
+        );
+    }
     let gpu_memory_utilization = pinned_gpu_memory_utilization.unwrap_or_else(|| {
         if physical_mb == 0 {
             0.9
@@ -1907,5 +1939,67 @@ mod tests {
         let args_str = args.join(" ");
         assert!(!args_str.contains("-b "), "args: {args_str}");
         assert!(!args_str.contains("-ub "), "args: {args_str}");
+    }
+}
+
+#[cfg(test)]
+mod minor_fix_tests {
+    use super::*;
+
+    fn gpu(total_mb: u64) -> HardwareSummary {
+        HardwareSummary {
+            gpus: Vec::new(),
+            total_vram_mb: total_mb,
+            free_vram_mb: total_mb,
+            system_ram_mb: 65536,
+            hardware_fingerprint: String::new(),
+        }
+    }
+
+    fn model(file_mb: u64, kv: u64) -> ModelSummary {
+        let mut m = ModelSummary::from_file("/x.gguf", Some(40), None, None, 32768, false, None)
+            .with_sizing(false, true, Some(kv));
+        m.file_size_mb = file_mb;
+        m
+    }
+
+    #[test]
+    fn context_is_bounded_when_the_gguf_states_no_maximum() {
+        let (context, _, _) = planned_load(&gpu(48000), &model(1000, 1024), &FitConfig::default());
+        assert_eq!(context, 131_072);
+    }
+
+    #[test]
+    fn partial_offload_leaves_room_for_the_context() {
+        // 10 GB usable, 20 GB weights, 32768 tokens * 320 KiB = 10 GB of KV.
+        let config = FitConfig::default();
+        let hw = gpu(10240 + u64::from(config.vram_reserve_mb));
+        let (_, ngl, _) = planned_load(&hw, &model(20480, 327_680), &config);
+        assert_eq!(ngl, 13);
+    }
+
+    #[test]
+    fn identical_levels_are_not_launched_twice() {
+        let mut m = model(1000, 1024);
+        m.context_floor = Some(32768);
+        m.context_auto = false;
+        let plans = build_level_ladder(&gpu(48000), &m, &FitConfig::default());
+        let levels: Vec<u8> = plans.iter().map(|p| p.level).collect();
+        assert_eq!(levels, vec![0, 2]);
+    }
+
+    #[test]
+    fn an_operator_kv_cache_type_survives_every_level() {
+        let m = model(1000, 1024);
+        let base: Vec<String> = ["--cache-type-k", "q4_0", "-ctv", "q4_0"]
+            .map(String::from)
+            .to_vec();
+        for plan in build_level_ladder(&gpu(48000), &m, &FitConfig::default()) {
+            let args = FitPlanner::apply_plan_to_args(&base, &plan);
+            assert!(
+                !args.iter().any(|a| a == "q8_0" || a == "--cache-type-v"),
+                "{args:?}"
+            );
+        }
     }
 }

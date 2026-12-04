@@ -96,8 +96,9 @@ fn parse_nvidia_smi_all_gpus(stdout: &str) -> Option<Vec<GpuDeviceInfo>> {
         let index = parts[0].parse::<usize>().ok()?;
         let name = parts[1].to_string();
         let total_mb = parse_csv_u64(parts[2])?;
-        let free_mb = parse_csv_u64(parts[3]).unwrap_or(0);
         let used_mb = parse_csv_u64(parts[4]).unwrap_or(0);
+        // `[N/A]` free memory must not read as a full card.
+        let free_mb = parse_csv_u64(parts[3]).unwrap_or_else(|| total_mb.saturating_sub(used_mb));
         let gpu_util_pct = parts.get(5).and_then(|t| parse_csv_pct(t)).unwrap_or(0);
         let mem_util_pct = parts.get(6).and_then(|t| parse_csv_pct(t)).unwrap_or(0);
         let temperature_c = parts.get(7).and_then(|t| parse_csv_pct(t)).unwrap_or(0);
@@ -286,5 +287,14 @@ mod tests {
         let stdout = "bad line\n0, RTX 4090, 24564, 22000, 2564\n";
         let gpus = parse_nvidia_smi_all_gpus(stdout).unwrap();
         assert_eq!(gpus.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod unavailable_field_tests {
+    #[test]
+    fn unavailable_free_memory_is_not_read_as_a_full_card() {
+        let gpus = super::parse_nvidia_smi_all_gpus("0, GPU, 24564, [N/A], 564").unwrap();
+        assert_eq!(gpus[0].free_mb, 24000);
     }
 }

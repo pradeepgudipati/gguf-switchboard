@@ -10,8 +10,11 @@ _config_rewrite() {
     tmp="$(mktemp)"
     if ${MIGRATE_SUDO:-} cat "$file" | awk "$program" >"$tmp" &&
         ! ${MIGRATE_SUDO:-} cmp -s "$tmp" "$file"; then
-        # tee keeps the file's owner and mode.
-        ${MIGRATE_SUDO:-} tee "$file" <"$tmp" >/dev/null && changed=0
+        # Write a copy (same owner and mode), then rename over the original so
+        # an interrupted deploy never leaves a half-written config.
+        ${MIGRATE_SUDO:-} cp -p "$file" "$file.new" &&
+            ${MIGRATE_SUDO:-} tee "$file.new" <"$tmp" >/dev/null &&
+            ${MIGRATE_SUDO:-} mv "$file.new" "$file" && changed=0
     fi
     rm -f "$tmp"
     return "$changed"

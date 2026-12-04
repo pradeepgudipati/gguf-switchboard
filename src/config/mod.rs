@@ -11,7 +11,9 @@ use std::path::Path;
 use serde::Deserialize;
 
 pub use hf_sync::{SyncSummary, sync_registry_from_hf};
-pub use models_cmd::{cmd_check_updates, cmd_files, cmd_pull, cmd_search, cmd_update};
+pub use models_cmd::{
+    cmd_check_updates, cmd_files, cmd_pull, cmd_search, cmd_update, configured_vram,
+};
 pub use models_local::{
     cmd_clean_local, cmd_delete_local, cmd_list_local, cmd_register_all_local, cmd_register_local,
 };

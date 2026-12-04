@@ -515,7 +515,9 @@ impl Scheduler {
     }
 
     async fn clear_loaded_slot(&self) {
-        *self.inner.loaded.write().await = None;
+        if let Some(model_id) = self.inner.loaded.write().await.take() {
+            clear_resource_gauges(&model_id);
+        }
         LOADED_MODEL.set(0);
         BACKEND_HEALTH.set(0);
         metrics::set_loaded_model_info(None);
@@ -837,6 +839,7 @@ impl Scheduler {
             let started = Instant::now();
             info!(model = %model_id, "Unloading model");
             backend.unload().await?;
+            clear_resource_gauges(model_id);
             info!(
                 model = %model_id,
                 elapsed_ms = started.elapsed().as_millis(),
@@ -1554,8 +1557,10 @@ impl SchedulerInner {
         let mut planner = FitPlanner::new(hardware, model, fit_config);
         let mut mtp_rejected = false;
 
+        let mut tried: Vec<String> = Vec::new();
         loop {
             let plan = planner.current_plan();
+            tried.push(plan.reason.clone());
             let attempt = plan.attempt;
             info!(
                 model = %model_id,
@@ -1622,6 +1627,7 @@ impl SchedulerInner {
                         model_id,
                         free_vram_mb,
                         weights_mb,
+                        &tried,
                         &message,
                     )));
                 }
@@ -1730,6 +1736,7 @@ impl SchedulerInner {
                             model_id,
                             free_vram_mb,
                             weights_mb,
+                            &tried,
                             &message,
                         )));
                     }
@@ -1927,6 +1934,7 @@ impl SchedulerInner {
             model_id,
             model_path,
             self.config.vram_gb,
+            self.config.vram_override,
             model_cfg.block_count,
         ) else {
             warn!(model = %model_id, "auto_ngl skipped; could not read model file size");
@@ -2097,14 +2105,23 @@ fn model_config_with_args(base: &ModelConfig, args: Vec<String>) -> ModelConfig 
 
 /// Report the context and VRAM use of a freshly loaded model.
 fn record_loaded_resources(model_id: &str, context: u32) {
-    let used_mb: u64 = crate::gpu::probe_all_gpus().iter().map(|g| g.used_mb).sum();
     crate::metrics::MODEL_CONTEXT_SIZE
         .with_label_values(&[model_id])
         .set(f64::from(context));
-    crate::metrics::MODEL_VRAM_USED_MB
-        .with_label_values(&[model_id])
-        .set(used_mb as f64);
-    info!(model = %model_id, context, vram_used_mb = used_mb, "Model resources");
+    let model_id = model_id.to_string();
+    // `nvidia-smi` is a blocking subprocess.
+    tokio::task::spawn_blocking(move || {
+        let used_mb: u64 = crate::gpu::probe_all_gpus().iter().map(|g| g.used_mb).sum();
+        crate::metrics::MODEL_VRAM_USED_MB
+            .with_label_values(&[&model_id])
+            .set(used_mb as f64);
+        info!(model = %model_id, context, vram_used_mb = used_mb, "Model resources");
+    });
+}
+
+fn clear_resource_gauges(model_id: &str) {
+    let _ = crate::metrics::MODEL_CONTEXT_SIZE.remove_label_values(&[model_id]);
+    let _ = crate::metrics::MODEL_VRAM_USED_MB.remove_label_values(&[model_id]);
 }
 
 /// Chat plans are sized from the VRAM free at that moment, so replaying one
@@ -2139,11 +2156,18 @@ fn plan_args(base: &[String], plan: &crate::fit::FitPlan, model_mtp: bool) -> Ve
     }
 }
 
-fn fit_failure_message(model_id: &str, free_mb: u64, weights_mb: u64, last_error: &str) -> String {
+fn fit_failure_message(
+    model_id: &str,
+    free_mb: u64,
+    weights_mb: u64,
+    tried: &[String],
+    last_error: &str,
+) -> String {
     format!(
-        "Model '{model_id}' does not fit: tried planned and levels 1-3; {free_mb} MB VRAM free, \
-         weights are {weights_mb} MB. Use a smaller quant or model, or lower context_size / ctx. \
-         Last error: {last_error}"
+        "Model '{model_id}' does not fit. Tried: {}. {free_mb} MB VRAM free, weights are \
+         {weights_mb} MB. Use a smaller quant or model, or lower context_size / ctx. \
+         Last error: {last_error}",
+        tried.join("; ")
     )
 }
 
@@ -2151,8 +2175,14 @@ fn fit_failure_message(model_id: &str, free_mb: u64, weights_mb: u64, last_error
 mod fit_failure_tests {
     #[test]
     fn exhausted_ladder_reports_what_was_tried() {
-        let msg = super::fit_failure_message("qwen", 11000, 22000, "out of memory");
-        for part in ["qwen", "levels 1-3", "11000 MB", "context_size"] {
+        let msg = super::fit_failure_message(
+            "qwen",
+            11000,
+            22000,
+            &["level 0: planned".to_string()],
+            "out of memory",
+        );
+        for part in ["qwen", "level 0: planned", "11000 MB", "context_size"] {
             assert!(msg.contains(part), "{msg}");
         }
     }

@@ -4,6 +4,8 @@ Release notes for each version live in [`releases/`](releases/) and on [GitHub R
 
 ## Unreleased
 
+- `[[models]].kv_cache_type` is now applied to llama.cpp launches; a `[defaults] context_size` other than 16384 caps automatic context sizing.
+
 - **VRAM is detected** — `vram_gb` is now an optional override; unset means the sum of all GPUs. `deploy.sh` stops writing `vram_gb`/`context_size`, and removes the values it wrote earlier. A `vram_gb` cap applies to the fit planner too (vLLM never below half of physical VRAM).
 - **Fit planner on by default** — context is sized to free VRAM; a load that does not fit is reduced in three levels, and reductions are no longer written to `models.toml`. `[fit] enabled = false` turns it off. Chat profiles are no longer cached, and `ggs models pull` no longer pins `context_size`, `ngl` or split flags. Hosts with no detected GPU and no `vram_gb` keep their configured layout. `deploy.sh` removes an unannotated `vram_gb = 12`; comment the line to keep it as a deliberate cap.
 - **MTP** — GGUFs with a drafting head get `mtp = true` at registration (`mtp = false` disables).

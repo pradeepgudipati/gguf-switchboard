@@ -42,4 +42,10 @@ fit_explicitly_disabled "$work/config.toml"
 printf '[fit]\nenabled = true\n[embedding_fit]\nenabled = false\n' >"$work/config.toml"
 ! fit_explicitly_disabled "$work/config.toml"
 
+printf 'vram_gb = 12\n' >"$work/config.toml"
+chmod 640 "$work/config.toml"
+migrate_vram_gb "$work/config.toml" >/dev/null
+[[ ! -e "$work/config.toml.new" ]]
+[[ "$(ls -l "$work/config.toml")" == -rw-r-----* ]]
+
 echo "config migration tests passed"

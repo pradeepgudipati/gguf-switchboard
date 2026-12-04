@@ -134,7 +134,7 @@ The CLI writes these fields with `ggs models pull vllm <repo>`. One entry may al
 | `defaults.vllm_command` | System-visible `uv` executable used to run vLLM |
 | `defaults.vllm_project` | Isolated uv project containing the managed vLLM installation |
 | `defaults.base_port` | Starting port; model at index *N* uses `base_port + N` unless `port` is set |
-| `defaults.context_size` | Fallback context, used only when it cannot be sized from VRAM (default `16384`) |
+| `defaults.context_size` | Fallback context when it cannot be sized from VRAM (default `16384`). Any other value also caps automatic sizing |
 | `auto_discover` | When `true`, any `.gguf` under `models_dir` not listed in `[[models]]` is registered at runtime |
 | `[[models]].alias` | Short id used in API requests (`model` field) |
 | `[[models]].file` | GGUF filename relative to `models_dir`, or absolute path |
@@ -504,7 +504,7 @@ priority = false
 | `startup_timeout` | Seconds to wait for a backend to become healthy |
 | `idle_timeout` | Seconds of inactivity before the priority model loads |
 | `default_backend` | Fallback backend engine name |
-| `vram_gb` | Optional override of GPU capacity in GB. Unset: the sum of all GPUs reported by `nvidia-smi`, or 12 with a warning when none can be queried. A value also caps what the fit planner may use (for vLLM, never below half of the physical VRAM) |
+| `vram_gb` | Optional override of GPU capacity in GB. Unset: the sum of all GPUs reported by `nvidia-smi`, or 12 with a warning when none can be queried. A value also caps what the fit planner may use (for vLLM, never below half of the physical VRAM; a pinned `gpu_memory_utilization` is used as written) |
 | `auto_ngl` | When `true`, pick `-ngl` at load from free VRAM + GGUF size (default: `false`) |
 | `models_file` | Path to model registry (`models.toml` or `models.json`) |
 | `models.<id>.backend` | Engine type (`llama.cpp` or `vllm`) |
@@ -530,7 +530,7 @@ priority = false
 For `llama.cpp` chat models in the registry, with the fit planner on (the default):
 
 1. `context_size` on the `[[models]]` entry, or a context flag in `extra_args`, is the starting value.
-2. Otherwise the planner picks the largest context where the weights, KV cache, draft context (MTP) and reserve fit in free VRAM, capped at the model's own maximum and never below 4096 or the entry's `ctx` floor.
+2. Otherwise the planner picks the largest context where the weights, KV cache, draft context (MTP) and reserve fit in free VRAM, capped at the model's own maximum (131072 when the GGUF states none) and any non-default `defaults.context_size`, and never below 4096 or the entry's `ctx` floor.
 3. When the KV shape cannot be read from the GGUF, or the weights alone do not fit, a size-based default is used, bounded by `defaults.context_size`.
 
 A reduced load (see below) can lower the context for that load only. Inline `[models.*]` blocks in `config.toml` use whatever `-c` you set in `args` directly.
@@ -637,7 +637,7 @@ ubatch_size = 2048         # physical micro-batch size (-ub); must be <= batch_s
 |-------|-------------|
 | `[[models]].gpu_fit` | Override the fit planner's GPU strategy for this model: `"auto"` (use planner) or `"manual"` (skip planning). |
 | `[[models]].split_mode` | Per-model GPU split mode override: `"layer"`, `"row"`, or `"none"`. Overrides `fit.split_mode`. |
-| `[[models]].kv_cache_type` | Per-model KV cache type override: `"q8_0"`, `"q4_0"`, etc. Overrides the planner's KV cache recommendation. |
+| `[[models]].kv_cache_type` | Per-model KV cache type for llama.cpp: `"q8_0"`, `"q4_0"`, etc. Kept at every reduction level. |
 | `[[models]].batch_size` | Logical batch size (`-b`). Cap on the tokens `llama-server` accepts across one request. Default: 2048 for embedding and reranker models, llama.cpp built-in otherwise. |
 | `[[models]].ubatch_size` | Physical micro-batch size (`-ub`). Clamped to `<= batch_size`. Cap on the tokens in a *single* input. Default: 2048 for embedding and reranker models, llama.cpp built-in otherwise. |
 

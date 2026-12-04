@@ -565,12 +565,13 @@ fn run_discover_models(args: &[String]) -> Result<(), Box<dyn std::error::Error>
         None => None,
     };
 
+    let (vram_gb, vram_override) = gguf_switchboard::config::configured_vram();
     let result = ModelsRegistry::rescan(
         models_dir.as_deref(),
         merge_registry.as_ref(),
         "llama.cpp",
-        12,
-        None,
+        vram_gb,
+        vram_override,
     )?;
     result.registry.write(&output)?;
 

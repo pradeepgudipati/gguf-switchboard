@@ -2077,6 +2077,11 @@ impl ModelsRegistry {
                     let mut extra = extra;
                     strip_fit_flag_pairs_from_slice(&mut extra);
                     args.extend(extra);
+                    if let Some(cache_type) = &entry.kv_cache_type {
+                        for flag in ["--cache-type-k", "--cache-type-v"] {
+                            args.extend([flag.to_string(), cache_type.clone()]);
+                        }
+                    }
 
                     kv_bytes = gguf_meta.as_ref().and_then(kv_bytes_per_token);
                     let has_head = gguf_meta
@@ -2133,7 +2138,14 @@ impl ModelsRegistry {
                 block_count,
                 ngl_pinned,
                 model_fingerprint,
-                max_context_from_gguf,
+                // A `[defaults] context_size` the operator chose bounds auto
+                // sizing; 16384 is the value older releases wrote themselves.
+                max_context_from_gguf: match self.defaults.context_size {
+                    ceiling if ceiling != default_context_size() => {
+                        Some(max_context_from_gguf.map_or(ceiling, |m| m.min(ceiling)))
+                    }
+                    _ => max_context_from_gguf,
+                },
                 runtime_profile: None,
                 mtp,
                 context_auto: entry.context_size.is_none()
@@ -2342,7 +2354,7 @@ fn build_vllm_args(
 }
 
 /// Flags that pin the serving context (llama.cpp and vLLM spellings).
-const CONTEXT_FLAGS: &[&str] = &["-c", "--ctx-size", "--max-model-len"];
+const CONTEXT_FLAGS: &[&str] = &["-c", "--ctx-size", "--context-size", "--max-model-len"];
 const NGL_FLAGS: &[&str] = &["-ngl", "--n-gpu-layers", "--gpu-layers"];
 
 /// True when `args` contains any of `names`, as `--flag value` or `--flag=value`.
@@ -2932,6 +2944,33 @@ mod tests {
         assert_eq!(crate::context::get_context_size(args), Some(4096));
         assert_eq!(args.iter().filter(|a| *a == "-ngl").count(), 1, "{args:?}");
         assert_eq!(crate::ngl::get_ngl(args), Some(20));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn expand_honours_operator_context_settings() {
+        let dir = mtp_dir("expand-context-settings");
+        write_mtp_gguf(&dir.join("qwen-mtp.gguf"));
+        let mut registry = mtp_test_registry(
+            &dir,
+            RegistryEntry {
+                alias: "qwen".to_string(),
+                file: "qwen-mtp.gguf".to_string(),
+                kv_cache_type: Some("q4_0".to_string()),
+                ..Default::default()
+            },
+        );
+        registry.defaults.context_size = 8192;
+        let models = registry.expand("llama.cpp", 24, None).unwrap();
+        let cfg = models.get("qwen").unwrap();
+        assert_eq!(cfg.max_context_from_gguf, Some(8192));
+        assert!(cfg.args.windows(2).any(|w| w == ["--cache-type-k", "q4_0"]));
+        assert!(cfg.args.windows(2).any(|w| w == ["--cache-type-v", "q4_0"]));
+
+        registry.models[0].extra_args = ["--context-size", "4096"].map(String::from).to_vec();
+        let models = registry.expand("llama.cpp", 24, None).unwrap();
+        assert!(!models.get("qwen").unwrap().context_auto);
 
         std::fs::remove_dir_all(&dir).ok();
     }
