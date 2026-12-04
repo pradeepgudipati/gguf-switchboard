@@ -141,13 +141,16 @@ fi
 # A prior sudo run in this tree leaves .git/objects root-owned and `git
 # stash` then dies with `insufficient permission ... .git/objects`.
 # Self-heal ownership (same class of issue as the root-owned build/ dir).
-if [[ -d "${LLAMA_DIR}/.git" ]] && ! touch "${LLAMA_DIR}/.git/.deploy-writability-check-$$" 2>/dev/null; then
+# Probe .git/objects too, not just top-level .git: in the observed failure the
+# top-level dir was still writable, so a top-level-only probe missed it and
+# the stash died on the first object write.
+if [[ -d "${LLAMA_DIR}/.git" ]] && ! { touch "${LLAMA_DIR}/.git/.deploy-writability-check-$$" 2>/dev/null && touch "${LLAMA_DIR}/.git/objects/.deploy-writability-check-$$" 2>/dev/null; }; then
   LLAMA_OWNER="${SUDO_USER:-$(id -un)}"
-  echo "==> ${LLAMA_DIR}/.git not writable (likely root-owned from a prior sudo run); fixing ownership to ${LLAMA_OWNER} with sudo..."
+  echo "==> ${LLAMA_DIR}/.git not fully writable (likely root-owned from a prior sudo run); fixing ownership to ${LLAMA_OWNER} with sudo..."
   sudo chown -R "$LLAMA_OWNER" "${LLAMA_DIR}/.git"
-  rm -f "${LLAMA_DIR}/.git/.deploy-writability-check-$$" 2>/dev/null || true
+  rm -f "${LLAMA_DIR}/.git/.deploy-writability-check-$$" "${LLAMA_DIR}/.git/objects/.deploy-writability-check-$$" 2>/dev/null || true
 else
-  rm -f "${LLAMA_DIR}/.git/.deploy-writability-check-$$" 2>/dev/null || true
+  rm -f "${LLAMA_DIR}/.git/.deploy-writability-check-$$" "${LLAMA_DIR}/.git/objects/.deploy-writability-check-$$" 2>/dev/null || true
 fi
 # A dirty build tree must never abort the deploy — but someone's local work
 # must never be silently discarded either. Stash (incl. untracked) and build
