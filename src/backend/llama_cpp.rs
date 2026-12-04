@@ -8,6 +8,8 @@ use async_trait::async_trait;
 use futures::{Stream, StreamExt};
 use reqwest::Client;
 use tokio::io::{AsyncBufReadExt, BufReader};
+
+use crate::backend::timings::parse_timing_line;
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
@@ -23,6 +25,20 @@ use crate::types::embeddings::{EmbeddingRequest, EmbeddingResponse};
 use crate::types::rerank::{RerankRequest, RerankResponse};
 
 use super::Backend;
+
+/// Map a non-success backend reply. A prompt that does not fit the context is
+/// the client's error, not a bad gateway.
+fn backend_status_error(status: reqwest::StatusCode, body: &str) -> RuntimeError {
+    let message = format!("Backend returned {status}: {body}");
+    if status == reqwest::StatusCode::BAD_REQUEST
+        && (body.contains("exceed_context_size_error")
+            || body.contains("exceeds the available context size"))
+    {
+        RuntimeError::InvalidRequest(message)
+    } else {
+        RuntimeError::BackendError(message)
+    }
+}
 
 /// llama.cpp backend: spawns `llama-server` as a child process and proxies
 /// OpenAI-compatible requests to it.
@@ -84,9 +100,7 @@ impl LlamaCppBackend {
                 .text()
                 .await
                 .unwrap_or_else(|_| "<unreadable body>".to_string());
-            return Err(RuntimeError::BackendError(format!(
-                "Backend returned {status}: {text}"
-            )));
+            return Err(backend_status_error(status, &text));
         }
         Ok(response)
     }
@@ -112,9 +126,7 @@ impl LlamaCppBackend {
                 .text()
                 .await
                 .unwrap_or_else(|_| "<unreadable body>".to_string());
-            return Err(RuntimeError::BackendError(format!(
-                "Backend returned {status}: {text}"
-            )));
+            return Err(backend_status_error(status, &text));
         }
         Ok(response)
     }
@@ -164,10 +176,14 @@ impl Backend for LlamaCppBackend {
 
         if let Some(stderr) = child.stderr.take() {
             let log = Arc::clone(&self.startup_stderr);
+            let model_id = self.model_id.clone();
             tokio::spawn(async move {
                 let mut reader = BufReader::new(stderr).lines();
                 let mut combined = String::new();
                 while let Ok(Some(line)) = reader.next_line().await {
+                    if let Some(timing) = parse_timing_line(&line) {
+                        crate::metrics::record_timing(&model_id, timing);
+                    }
                     if combined.len() < 65_536 {
                         combined.push_str(&line);
                         combined.push('\n');
@@ -704,5 +720,21 @@ health_url = "http://127.0.0.1:8087/health"
             serde_json::from_value(raw).expect("must deserialize after normalization");
         let tool_calls = response.choices[0].message.tool_calls.as_ref().unwrap();
         assert_eq!(tool_calls[0].function.arguments, "{\"message\":\"hello\"}");
+    }
+}
+
+#[cfg(test)]
+mod status_error_tests {
+    use super::*;
+
+    #[test]
+    fn backend_status_error_maps_context_overflow_to_400() {
+        let e = backend_status_error(
+            reqwest::StatusCode::BAD_REQUEST,
+            r#"{"error":{"type":"exceed_context_size_error","message":"request (40000 tokens) exceeds the available context size (32768 tokens)"}}"#,
+        );
+        assert!(matches!(e, RuntimeError::InvalidRequest(ref m) if m.contains("40000 tokens")));
+        let e = backend_status_error(reqwest::StatusCode::INTERNAL_SERVER_ERROR, "boom");
+        assert!(matches!(e, RuntimeError::BackendError(_)));
     }
 }

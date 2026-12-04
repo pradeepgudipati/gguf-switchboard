@@ -351,6 +351,65 @@ pub fn record_phase(model: &str, phase_name: &str, secs: f64) {
 
 /// Register all metrics with the custom registry. Idempotent, so it is safe to
 /// call from both `main` and tests that live in the same process.
+pub static MODEL_TOKENS_PER_SECOND: LazyLock<prometheus::GaugeVec> = LazyLock::new(|| {
+    prometheus::GaugeVec::new(
+        Opts::new(
+            "gguf_model_tokens_per_second",
+            "Generation speed of the last request",
+        ),
+        &["model"],
+    )
+    .expect("failed to create MODEL_TOKENS_PER_SECOND")
+});
+
+pub static MODEL_DRAFT_ACCEPTANCE: LazyLock<prometheus::GaugeVec> = LazyLock::new(|| {
+    prometheus::GaugeVec::new(
+        Opts::new(
+            "gguf_model_draft_acceptance_ratio",
+            "Speculative draft acceptance of the last request",
+        ),
+        &["model"],
+    )
+    .expect("failed to create MODEL_DRAFT_ACCEPTANCE")
+});
+
+pub static MODEL_CONTEXT_SIZE: LazyLock<prometheus::GaugeVec> = LazyLock::new(|| {
+    prometheus::GaugeVec::new(
+        Opts::new(
+            "gguf_model_context_size",
+            "Context size of the loaded model",
+        ),
+        &["model"],
+    )
+    .expect("failed to create MODEL_CONTEXT_SIZE")
+});
+
+pub static MODEL_VRAM_USED_MB: LazyLock<prometheus::GaugeVec> = LazyLock::new(|| {
+    prometheus::GaugeVec::new(
+        Opts::new(
+            "gguf_model_vram_used_mb",
+            "VRAM in use across GPUs after the model loaded",
+        ),
+        &["model"],
+    )
+    .expect("failed to create MODEL_VRAM_USED_MB")
+});
+
+/// Record a speed or acceptance value read from the backend log.
+pub fn record_timing(model: &str, timing: crate::backend::timings::LogTiming) {
+    use crate::backend::timings::LogTiming;
+    match timing {
+        LogTiming::GenTokensPerSec(v) => {
+            MODEL_TOKENS_PER_SECOND.with_label_values(&[model]).set(v);
+            tracing::info!(model, tokens_per_second = v, "Generation speed");
+        }
+        LogTiming::DraftAcceptance(v) => {
+            MODEL_DRAFT_ACCEPTANCE.with_label_values(&[model]).set(v);
+            tracing::info!(model, draft_acceptance = v, "Draft acceptance");
+        }
+    }
+}
+
 pub fn register_all() {
     static REGISTERED: std::sync::Once = std::sync::Once::new();
     REGISTERED.call_once(register_all_inner);
@@ -358,6 +417,14 @@ pub fn register_all() {
 
 fn register_all_inner() {
     let r = &*REGISTRY;
+    r.register(Box::new(MODEL_TOKENS_PER_SECOND.clone()))
+        .expect("register MODEL_TOKENS_PER_SECOND");
+    r.register(Box::new(MODEL_DRAFT_ACCEPTANCE.clone()))
+        .expect("register MODEL_DRAFT_ACCEPTANCE");
+    r.register(Box::new(MODEL_CONTEXT_SIZE.clone()))
+        .expect("register MODEL_CONTEXT_SIZE");
+    r.register(Box::new(MODEL_VRAM_USED_MB.clone()))
+        .expect("register MODEL_VRAM_USED_MB");
     r.register(Box::new(REQUEST_TOTAL.clone()))
         .expect("register REQUEST_TOTAL");
     r.register(Box::new(INFERENCE_LATENCY.clone()))

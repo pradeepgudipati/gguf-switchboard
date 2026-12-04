@@ -147,6 +147,7 @@ impl Scheduler {
 
     /// Spawn priority and memory background watchers.
     pub fn start_watchers(self: &Arc<Self>) -> WatcherHandles {
+        self.log_resource_check();
         let cancel = CancellationToken::new();
         let priority = self.spawn_priority_watcher(cancel.clone());
         let memory = self.spawn_memory_watcher(cancel.clone());
@@ -154,6 +155,43 @@ impl Scheduler {
             cancel,
             priority,
             memory,
+        }
+    }
+
+    /// Log the detected GPUs and warn about models that do not fit on them.
+    fn log_resource_check(&self) {
+        let hw = crate::fit::HardwareSummary::probe_with_override(
+            self.inner.config.vram_gb,
+            self.inner.config.vram_override,
+        );
+        info!(
+            gpus = hw.gpus.len(),
+            total_vram_mb = hw.total_vram_mb,
+            free_vram_mb = hw.free_vram_mb,
+            "Detected GPU resources"
+        );
+        let usable =
+            hw.usable_vram_mb(self.inner.config.fit.vram_reserve_mb * hw.gpus.len().max(1) as u32);
+        for (id, cfg) in self.inner.models.read().iter() {
+            let Some(path) = crate::ngl::model_path_from_args(&cfg.args) else {
+                continue;
+            };
+            if !cfg.context_auto
+                && let Some(context) = get_context_size(&cfg.args)
+            {
+                info!(model = %id, context, "Model has a fixed context size");
+            }
+            let weights_mb = std::fs::metadata(path)
+                .map(|m| m.len() / (1024 * 1024))
+                .unwrap_or(0);
+            if weights_mb > usable {
+                warn!(
+                    model = %id,
+                    weights_mb,
+                    usable_vram_mb = usable,
+                    "Model weights do not fit in VRAM; it will run partly on CPU or fail"
+                );
+            }
         }
     }
 
@@ -1446,6 +1484,7 @@ impl SchedulerInner {
                         BACKEND_HEALTH.set(1);
                         self.store_runtime_profile(model_id, &cached.plan, "cached")
                             .await;
+                        record_loaded_resources(model_id, cached.plan.context_size);
                         info!(
                             model = %model_id,
                             elapsed_ms = elapsed.as_millis(),
@@ -1604,6 +1643,7 @@ impl SchedulerInner {
                         "auto-fit"
                     };
                     self.store_runtime_profile(model_id, plan, source).await;
+                    record_loaded_resources(model_id, plan.context_size);
                     if reduced || plan.ngl < planner.model().block_count.unwrap_or(0) {
                         warn!(
                             model = %model_id,
@@ -2049,6 +2089,18 @@ fn model_config_with_args(base: &ModelConfig, args: Vec<String>) -> ModelConfig 
         args,
         ..base.clone()
     }
+}
+
+/// Report the context and VRAM use of a freshly loaded model.
+fn record_loaded_resources(model_id: &str, context: u32) {
+    let used_mb: u64 = crate::gpu::probe_all_gpus().iter().map(|g| g.used_mb).sum();
+    crate::metrics::MODEL_CONTEXT_SIZE
+        .with_label_values(&[model_id])
+        .set(f64::from(context));
+    crate::metrics::MODEL_VRAM_USED_MB
+        .with_label_values(&[model_id])
+        .set(used_mb as f64);
+    info!(model = %model_id, context, vram_used_mb = used_mb, "Model resources");
 }
 
 /// llama-server args for `plan`, dropping switchboard's MTP flags when the plan
