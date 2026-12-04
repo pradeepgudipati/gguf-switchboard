@@ -60,7 +60,7 @@ corresponding update check.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `LLAMA_DIR` | `~/llama.cpp` | llama.cpp source checkout path |
+| `LLAMA_DIR` | `/opt/llama.cpp` under `./deploy.sh` (`~/llama.cpp` standalone) | llama.cpp source checkout path |
 | `PREFIX` | `/usr/local` | Install prefix for llama-server binary |
 | `SERVICE` | `gguf-switchboard` | systemd service name |
 | `LLAMA_RELEASE_CHANNEL` | `stable` | `stable` (semver tags) or `nightly` (build snapshots) |

@@ -159,6 +159,7 @@ test "$CONFIG_FILE" = "/opt/gguf-switchboard/config.toml"
 test "$MODELS_FILE" = "/opt/gguf-switchboard/models.toml"
 test "$BIN" = "/usr/local/bin/gguf-switchboard"
 test "$LLAMA_SERVER" = "/usr/local/bin/llama-server"
+test "$LLAMA_SOURCE_DIR" = "/opt/llama.cpp"
 
 custom_registry="$TMP/custom-vllm-defaults.toml"
 cat >"$custom_registry" <<'EOF'

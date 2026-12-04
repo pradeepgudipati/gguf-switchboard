@@ -38,6 +38,20 @@ VLLM_RELEASE_CHANNEL="${VLLM_RELEASE_CHANNEL:-stable}"
 SERVICE_FILE="/etc/systemd/system/gguf-switchboard.service"
 ETC_DIR="/etc/gguf-switchboard"
 
+# System-wide llama.cpp source checkout: a peer of the install dir, never
+# under a user's $HOME — the service must not depend on a login account
+# surviving. (Nesting it inside $INSTALL_DIR would be worse: that tree is an
+# rsync target and a git checkout that deploy auto-stashes with
+# --include-untracked, so a multi-GB source+build tree would get swept into
+# the app's own stash/sync.) An explicit LLAMA_DIR in the environment still
+# wins (e.g. standalone dev checkouts); only the deploy default moves here.
+LLAMA_SOURCE_DIR="/opt/llama.cpp"
+LLAMA_DIR_MANAGED=false
+if [[ -z "${LLAMA_DIR:-}" ]]; then
+    LLAMA_DIR="$LLAMA_SOURCE_DIR"
+    LLAMA_DIR_MANAGED=true
+fi
+
 REPO_URL="https://github.com/pradeepgudipati/gguf-switchboard.git"
 # Source checkout only (build/rsync). Runtime never lives here.
 REPO_DIR="${GGUF_SWITCHBOARD_DIR:-$HOME/gguf-switchboard}"
@@ -174,6 +188,28 @@ fix_install_ownership() {
     sudo chown -R "${DEPLOY_OWNER}:${SERVICE_GROUP}" "$INSTALL_DIR"
     sudo chmod -R g+rwX "$INSTALL_DIR"
     sudo find "$INSTALL_DIR" -type d -exec chmod g+s {} \;
+}
+
+# System llama.cpp source dir: created once with deploy-owner ownership so
+# normal-user git/build works without sudo. Only manages the default system
+# path — an explicit LLAMA_DIR override is the caller's responsibility.
+ensure_llama_source_dir() {
+    [[ "$LLAMA_DIR_MANAGED" == "true" ]] || return 0
+    if [[ ! -d "$LLAMA_DIR" ]]; then
+        echo "==> Creating llama.cpp source dir $LLAMA_DIR..."
+        sudo mkdir -p "$LLAMA_DIR"
+    fi
+    sudo chown "${DEPLOY_OWNER}:${SERVICE_GROUP}" "$LLAMA_DIR"
+    sudo chmod 2775 "$LLAMA_DIR"
+    # Point out the legacy checkout; the new tree clones fresh on first use.
+    # The old dir is left untouched (never deleted) — remove it manually once
+    # the new tree has built, carrying over any stashes/patches you still need.
+    local owner_home=""
+    owner_home="$(getent passwd "$DEPLOY_OWNER" | cut -d: -f6 2>/dev/null || true)"
+    if [[ -n "$owner_home" && -d "${owner_home}/llama.cpp" && "${owner_home}/llama.cpp" != "$LLAMA_DIR" ]]; then
+        echo "    NOTE: legacy checkout at ${owner_home}/llama.cpp is no longer used by deploy."
+        echo "          After a successful build from $LLAMA_DIR, remove it (or keep it for reference)."
+    fi
 }
 
 # Root-owned files (from `sudo` runs) break the ggs service user at runtime.
@@ -1104,6 +1140,7 @@ if command -v apt-get >/dev/null 2>&1; then
 fi
 
 if [[ "$SKIP_LLAMA_CPP" != "true" ]]; then
+    ensure_llama_source_dir
     echo "==> Checking CUDA llama.cpp release..."
     # A prior `sudo cmake --build` in the llama.cpp tree leaves a root-owned
     # build/ dir that dies with `rm: ... Permission denied`. update-llama-cpp.sh
@@ -1123,6 +1160,7 @@ if [[ "$SKIP_LLAMA_CPP" != "true" ]]; then
     [[ "$SKIP_PULL" == "true" ]] && llama_skip_pull=1
     LLAMA_DEPLOY_LOG="$(mktemp)"
     if SKIP_SERVICE=1 SKIP_PULL="$llama_skip_pull" LLAMA_RELEASE_CHANNEL="$LLAMA_RELEASE_CHANNEL" \
+        LLAMA_DIR="$LLAMA_DIR" \
         "$SOURCE_DIR/scripts/update-llama-cpp.sh" 2>&1 | tee "$LLAMA_DEPLOY_LOG"; then
         if grep -q 'already current' "$LLAMA_DEPLOY_LOG"; then
             LLAMA_DEPLOY_STATUS="current; no rebuild; $LLAMA_RELEASE_CHANNEL"

@@ -6,7 +6,7 @@
 #   ./scripts/update-llama-cpp.sh
 #
 # Env overrides:
-#   LLAMA_DIR   Source tree (default: $HOME/llama.cpp)
+#   LLAMA_DIR   Source tree (default: $HOME/llama.cpp standalone; deploy.sh uses /opt/llama.cpp)
 #   PREFIX      Install prefix (default: /usr/local)
 #   SERVICE     systemd unit name (default: gguf-switchboard)
 #   SKIP_PULL=1 Skip git pull
