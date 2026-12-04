@@ -75,19 +75,30 @@ route OpenAI-compatible traffic
 The uv environment is created at:
 
 ```
-/opt/gguf-switchboard/vllm-runtime/
+/opt/vllm/
 ```
+
+`deploy.sh` owns the project files (`pyproject.toml`, `uv.lock`) and copies
+them from the checkout on every run; `uv` owns `.venv`. An explicit
+`VLLM_PROJECT_DIR` environment variable overrides the location.
+
+Older deploys kept the runtime inside the install tree
+(`/opt/gguf-switchboard/vllm-runtime/.venv`). Once the replacement runtime
+passes its import probe, deploy deletes that superseded venv — the same
+"verify, then remove the old copy" contract used for the llama.cpp tree — and
+repoints a stale `vllm_project` entry in `models.toml` at `/opt/vllm`. If the
+new runtime is not verified, the old install is left in place as a fallback.
 
 ### Managing the environment
 
 ```bash
 # Check vLLM version (import probe: safe without a GPU; `vllm --version`
 # infers the device type at startup and crashes on driver-less hosts)
-/usr/local/bin/uv run --project /opt/gguf-switchboard/vllm-runtime python -c "import importlib.metadata; print(importlib.metadata.version('vllm'))"
+/usr/local/bin/uv run --project /opt/vllm python -c "import importlib.metadata; print(importlib.metadata.version('vllm'))"
 
 # Recreate environment
-rm -rf /opt/gguf-switchboard/vllm-runtime/.venv
-/usr/local/bin/uv sync --project /opt/gguf-switchboard/vllm-runtime
+rm -rf /opt/vllm/.venv
+/usr/local/bin/uv sync --project /opt/vllm
 ```
 
 ## GPU selection

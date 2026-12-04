@@ -17,7 +17,7 @@ vLLM-specific errors and uv environment issues.
 
 **Solutions:**
 
-1. Check vLLM installation (import probe — safe without a GPU): `/usr/local/bin/uv run --project /opt/gguf-switchboard/vllm-runtime python -c "import importlib.metadata; print(importlib.metadata.version('vllm'))"`
+1. Check vLLM installation (import probe — safe without a GPU): `/usr/local/bin/uv run --project /opt/vllm python -c "import importlib.metadata; print(importlib.metadata.version('vllm'))"`
 2. Check CUDA: `nvcc --version`
 3. Check model compatibility
 4. Check logs: `ggs logs`
@@ -33,7 +33,7 @@ import probe above still succeeds; only `vllm serve` (and the old
 
 1. `nvidia-smi -L` must list a GPU; `ls -l /dev/nvidia*` must exist.
 2. Unset an empty `CUDA_VISIBLE_DEVICES` (it hides all GPUs).
-3. Confirm torch sees CUDA: `/usr/local/bin/uv run --project /opt/gguf-switchboard/vllm-runtime python -c "import torch; print(torch.cuda.is_available())"`.
+3. Confirm torch sees CUDA: `/usr/local/bin/uv run --project /opt/vllm python -c "import torch; print(torch.cuda.is_available())"`.
 4. vLLM requires a CUDA GPU — there is no CPU fallback for serving.
 
 ## Unexpected dependency upgrades (tokenspeed-triton, xgrammar, ...)
@@ -47,6 +47,24 @@ transitive pins on every deploy.
    Refresh it deliberately with `uv lock --project vllm-runtime --python 3.12`
    (Python is capped at `<3.13`: torch/vLLM wheels lag new CPython releases).
 2. Verify drift with `./deploy.sh` (the locked fast path re-syncs to the lock).
+
+## `models.toml vllm_project is stale` / deploy demands a working vLLM runtime
+
+**Cause:** the runtime moved to `/opt/vllm`, but `models.toml` still names an
+older project path (for example `/opt/gguf-switchboard/vllm-runtime`, or a
+`~/…` form the service cannot expand because it spawns without a shell). The
+old tree keeps its `pyproject.toml` after the venv is gone, so the path looks
+valid but the import probe fails.
+
+**Solutions:**
+
+1. Re-run `./deploy.sh`. A registered project that fails its import probe is
+   repointed at `/opt/vllm` automatically, and the superseded in-tree venv is
+   deleted once the new runtime verifies. Working custom paths are preserved.
+2. Inspect the exact values deploy used — the failure message prints
+   `vllm_command`, `vllm_project`, and which half failed.
+3. Pin a different location deliberately with `vllm_project = "/path/to/project"`
+   (absolute path, no `~`) and `VLLM_PROJECT_DIR=/path/to/project ./deploy.sh`.
 
 ## uv environment creation failed
 
@@ -91,8 +109,8 @@ transitive pins on every deploy.
 If the environment is corrupted:
 
 ```bash
-rm -rf /opt/gguf-switchboard/vllm-runtime/.venv
-/usr/local/bin/uv sync --project /opt/gguf-switchboard/vllm-runtime
+rm -rf /opt/vllm/.venv
+/usr/local/bin/uv sync --project /opt/vllm
 ```
 
 ## See also

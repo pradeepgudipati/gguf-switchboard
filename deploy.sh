@@ -6,6 +6,8 @@
 #   /var/lib/gguf-switchboard/      models/ + usage.db
 #   /usr/local/bin/gguf-switchboard
 #   /usr/local/bin/llama-server     (required; install via scripts/update-llama-cpp.sh)
+#   /opt/llama.cpp                  llama.cpp source checkout + build
+#   /opt/vllm                       vLLM uv project + venv
 #   /etc/systemd/system/gguf-switchboard.service  (User=ggs)
 #
 # Flags:
@@ -58,6 +60,16 @@ LLAMA_DIR_MANAGED=false
 if [[ -z "${LLAMA_DIR:-}" ]]; then
     LLAMA_DIR="$LLAMA_SOURCE_DIR"
     LLAMA_DIR_MANAGED=true
+fi
+
+# System-wide vLLM runtime project: same reasoning as the llama.cpp tree above.
+# It is a peer of the install dir, not a child of it — $INSTALL_DIR is an rsync
+# target, so a multi-GB venv nested there rides along on every sync and is easy
+# to clobber. deploy only seeds pyproject.toml/uv.lock here; uv owns .venv.
+# An explicit VLLM_PROJECT_DIR in the environment still wins.
+VLLM_PROJECT_SOURCE_DIR="/opt/vllm"
+if [[ -z "${VLLM_PROJECT_DIR:-}" ]]; then
+    VLLM_PROJECT_DIR="$VLLM_PROJECT_SOURCE_DIR"
 fi
 
 REPO_URL="https://github.com/pradeepgudipati/gguf-switchboard.git"
@@ -274,6 +286,63 @@ ensure_llama_source_dir() {
     fi
 }
 
+# Seed the system-wide vLLM project from the deployed checkout. uv syncs the
+# environment into $VLLM_PROJECT_DIR/.venv; deploy only owns the two project
+# files so a repo change (vLLM version range, refreshed uv.lock) reaches the
+# runtime without hand-editing /opt.
+ensure_vllm_project_dir() {
+    local source_project="$1"
+    [[ -f "$source_project/pyproject.toml" ]] || {
+        echo "ERROR: vLLM runtime project missing: $source_project/pyproject.toml" >&2
+        return 1
+    }
+
+    if [[ ! -d "$VLLM_PROJECT_DIR" ]]; then
+        echo "==> Creating vLLM runtime project dir $VLLM_PROJECT_DIR..."
+        sudo mkdir -p "$VLLM_PROJECT_DIR"
+    fi
+    sudo chown "${DEPLOY_OWNER}:${SERVICE_GROUP}" "$VLLM_PROJECT_DIR"
+    sudo chmod 2775 "$VLLM_PROJECT_DIR"
+    sudo install -o "${DEPLOY_OWNER}" -g "${SERVICE_GROUP}" -m 664 \
+        "$source_project/pyproject.toml" "$VLLM_PROJECT_DIR/pyproject.toml"
+    if [[ -f "$source_project/uv.lock" ]]; then
+        sudo install -o "${DEPLOY_OWNER}" -g "${SERVICE_GROUP}" -m 664 \
+            "$source_project/uv.lock" "$VLLM_PROJECT_DIR/uv.lock"
+    fi
+
+    # Older deploys kept the runtime inside the install tree. Its venv is large
+    # and now dead weight; retire_legacy_vllm_runtime removes it once the
+    # replacement is verified, so a failed migration always keeps a fallback.
+    local legacy="${INSTALL_DIR}/vllm-runtime"
+    if [[ -f "$legacy/.venv/pyvenv.cfg" ]]; then
+        echo "    NOTE: legacy vLLM venv at $legacy/.venv is superseded by $VLLM_PROJECT_DIR"
+        echo "          and will be removed once the new runtime passes its import probe."
+    fi
+}
+
+# Same contract as the llama.cpp tree: superseded copies are deleted only after
+# the replacement is proven usable, so a failed migration always leaves a
+# working install behind. The in-tree venv is deploy-owned (--reinstall-vllm
+# wipes it too), so it is retired without a prompt; user-home installs stay
+# with prompt_cleanup_legacy_installs, which asks before deleting.
+retire_legacy_vllm_runtime() {
+    local new_project="${1:-$VLLM_PROJECT_DIR}"
+    local in_tree="${INSTALL_DIR}/vllm-runtime"
+
+    [[ -d "$in_tree/.venv" ]] || return 0
+    [[ "$in_tree" != "$new_project" ]] || return 0
+
+    if ! vllm_ready "$new_project"; then
+        echo "    NOTE: keeping legacy vLLM venv; $new_project failed its import probe."
+        return 0
+    fi
+
+    echo "==> Removing superseded vLLM venv → $in_tree/.venv..."
+    rm -rf "$in_tree/.venv" 2>/dev/null || sudo rm -rf "$in_tree/.venv"
+    echo "    Removed $in_tree/.venv ($new_project is verified)"
+    return 0
+}
+
 # Forced clean reinstall of the managed llama.cpp source tree. Refuses when
 # the tree holds stashed work (rm -rf would destroy the recovery data);
 # with an explicit LLAMA_DIR override it does nothing (caller's tree).
@@ -321,7 +390,8 @@ prompt_cleanup_legacy_installs() {
         legacy_llama="${owner_home}/llama.cpp"
     fi
     local -a legacy_vllm=()
-    local -a candidates=(/opt/vllm /usr/local/vllm)
+    # `/opt/vllm` is the managed runtime now, so it must never be a candidate.
+    local -a candidates=(/usr/local/vllm)
     if [[ -n "$owner_home" ]]; then
         candidates+=("${owner_home}/vllm" "${owner_home}/vllm-runtime" "${owner_home}/.venv")
     fi
@@ -826,41 +896,155 @@ offer_group_activation() {
     echo "==> NOTE: '$SERVICE_GROUP' group is not active in this shell; run: newgrp $SERVICE_GROUP  (or log out and back in)"
 }
 
+# models.toml stores vllm_command/vllm_project verbatim and the service spawns
+# them without a shell, so a hand-written `~/...` or `$HOME/...` would reach the
+# command literally and never resolve. Expand those prefixes like a shell would.
+# shellcheck disable=SC2088  # `~/` is a literal prefix to match, not a path
+expand_registry_value() {
+    local value="$1"
+    case "$value" in
+        "~") printf '%s\n' "$HOME" ;;
+        "~/"*) printf '%s\n' "$HOME/${value:2}" ;;
+        '$HOME') printf '%s\n' "$HOME" ;;
+        '$HOME/'*) printf '%s\n' "${value/\$HOME/$HOME}" ;;
+        *) printf '%s\n' "$value" ;;
+    esac
+}
+
+# Can the configured command be spawned here? Bare names (`uv` is the
+# discover-models default) resolve through PATH; absolute paths must exist.
+registry_command_resolves() {
+    local command="$1"
+    [[ -n "$command" ]] || return 1
+    if [[ "$command" == /* ]]; then
+        [[ -x "$command" ]]
+    else
+        command -v "$command" >/dev/null 2>&1
+    fi
+}
+
+registry_project_ready() {
+    local project="$1"
+    [[ -n "$project" && -r "$project/pyproject.toml" ]]
+}
+
+# A readable pyproject.toml alone proves nothing: an older install tree keeps
+# its project files after the venv is gone, so the project looks ready while
+# `uv run --no-sync` has nothing to run. Treat a project as usable only when
+# the import probe also succeeds.
+registry_vllm_project_usable() {
+    local project="$1" command="${2:-$UV_BIN}"
+    registry_project_ready "$project" || return 1
+    registry_command_resolves "$command" || return 1
+    # Import probe, not `vllm --version`: the CLI entrypoint infers the
+    # device type at startup and crashes on GPU-less/driver-broken hosts
+    # (`Can't initialize NVML` / `Failed to infer device type`) even when
+    # the install is fine.
+    "$command" run --no-sync --project "$project" python -c \
+        "import importlib.metadata, sys; print(importlib.metadata.version('vllm'))" >/dev/null 2>&1
+}
+
 configure_vllm_defaults() {
     local file="$1"
     [[ -r "$file" ]] || sudo test -r "$file" || return 1
 
-    local content need_command need_project tmp
+    local content current_command current_project
     content="$(read_config "$file")"
-    need_command=true
-    need_project=true
-    printf '%s\n' "$content" | grep -q '^vllm_command[[:space:]]*=' && need_command=false
-    printf '%s\n' "$content" | grep -q '^vllm_project[[:space:]]*=' && need_project=false
+    current_command="$(printf '%s\n' "$content" | awk -F'"' '/^vllm_command[[:space:]]*=/ { print $2; exit }')"
+    current_project="$(printf '%s\n' "$content" | awk -F'"' '/^vllm_project[[:space:]]*=/ { print $2; exit }')"
+
+    # Repair instead of clobber. A value is rewritten only when it cannot work
+    # on this host — a `~/`/`$HOME/` form the service would not expand, a
+    # command nothing can spawn, or a project dir whose import probe fails (a
+    # `.venv` lost to a previous install location, the usual case when
+    # models.toml was carried over from an older deploy) — and the deploy's
+    # canonical runtime does work. A custom value that resolves here is left
+    # exactly as the user set it.
+    local command_value="" project_value=""
+    local need_command=false need_project=false
+
+    if [[ -n "$current_command" ]]; then
+        local expanded_command
+        expanded_command="$(expand_registry_value "$current_command")"
+        if [[ "$expanded_command" != "$current_command" ]]; then
+            command_value="$expanded_command"
+            need_command=true
+        fi
+        if ! registry_command_resolves "$expanded_command" \
+            && registry_command_resolves "$UV_BIN"; then
+            command_value="$UV_BIN"
+            need_command=true
+        fi
+    else
+        command_value="$UV_BIN"
+        need_command=true
+    fi
+
+    if [[ -n "$current_project" ]]; then
+        local expanded_project probe_command=""
+        expanded_project="$(expand_registry_value "$current_project")"
+        if registry_command_resolves "$command_value"; then
+            probe_command="$command_value"
+        elif registry_command_resolves "$UV_BIN"; then
+            probe_command="$UV_BIN"
+        fi
+        if [[ "$expanded_project" != "$current_project" ]]; then
+            project_value="$expanded_project"
+            need_project=true
+        fi
+        if ! registry_vllm_project_usable "$expanded_project" "${probe_command:-$UV_BIN}" \
+            && registry_vllm_project_usable "$VLLM_PROJECT_DIR" "${probe_command:-$UV_BIN}"; then
+            project_value="$VLLM_PROJECT_DIR"
+            need_project=true
+        fi
+    else
+        project_value="$VLLM_PROJECT_DIR"
+        need_project=true
+    fi
+
+    if [[ "$need_command" == "true" && -n "$current_command" \
+        && "$command_value" != "$current_command" ]]; then
+        echo "==> models.toml vllm_command does not run here ('$current_command'); using '$command_value'."
+    fi
+    if [[ "$need_project" == "true" && -n "$current_project" \
+        && "$project_value" != "$current_project" ]]; then
+        echo "==> models.toml vllm_project is stale ('$current_project'); using '$project_value'."
+    fi
+
     if [[ "$need_command" == "false" && "$need_project" == "false" ]]; then
         return 0
     fi
 
+    local tmp
     tmp="$(mktemp)"
     printf '%s\n' "$content" | awk \
-        -v add_command="$need_command" \
-        -v add_project="$need_project" \
-        -v uv_bin="$UV_BIN" \
-        -v project_dir="$VLLM_PROJECT_DIR" '
-        function emit_missing() {
+        -v command_value="$command_value" \
+        -v project_value="$project_value" \
+        -v set_command="$need_command" \
+        -v set_project="$need_project" '
+        function flush_missing() {
             if (emitted) return
-            if (add_command == "true") print "vllm_command = \"" uv_bin "\""
-            if (add_project == "true") print "vllm_project = \"" project_dir "\""
+            if (set_command == "true" && !seen_command) print "vllm_command = \"" command_value "\""
+            if (set_project == "true" && !seen_project) print "vllm_project = \"" project_value "\""
             emitted = 1
         }
         /^\[defaults\]$/ { in_defaults = 1; found_defaults = 1; print; next }
-        /^\[/ && in_defaults { emit_missing(); in_defaults = 0 }
+        /^\[/ && in_defaults { flush_missing(); in_defaults = 0 }
+        in_defaults && /^vllm_command[[:space:]]*=/ {
+            seen_command = 1
+            if (set_command == "true") { print "vllm_command = \"" command_value "\""; next }
+        }
+        in_defaults && /^vllm_project[[:space:]]*=/ {
+            seen_project = 1
+            if (set_project == "true") { print "vllm_project = \"" project_value "\""; next }
+        }
         { print }
         END {
-            if (in_defaults) emit_missing()
+            if (in_defaults) flush_missing()
             if (!found_defaults) {
                 print ""
                 print "[defaults]"
-                emit_missing()
+                flush_missing()
             }
         }
     ' >"$tmp"
@@ -875,12 +1059,14 @@ configure_vllm_defaults() {
 registry_vllm_command() {
     local file="$1" value
     value="$(read_config "$file" | awk -F'"' '/^vllm_command[[:space:]]*=/ { print $2; exit }')"
+    value="$(expand_registry_value "$value")"
     printf '%s\n' "${value:-$UV_BIN}"
 }
 
 registry_vllm_project() {
     local file="$1" value
     value="$(read_config "$file" | awk -F'"' '/^vllm_project[[:space:]]*=/ { print $2; exit }')"
+    value="$(expand_registry_value "$value")"
     printf '%s\n' "${value:-$VLLM_PROJECT_DIR}"
 }
 
@@ -888,13 +1074,8 @@ registry_vllm_ready() {
     local file="$1" command project
     command="$(registry_vllm_command "$file")"
     project="$(registry_vllm_project "$file")"
-    [[ -x "$command" && -r "$project/pyproject.toml" ]] || return 1
-    # Import probe, not `vllm --version`: the CLI entrypoint infers the
-    # device type at startup and crashes on GPU-less/driver-broken hosts
-    # (`Can't initialize NVML` / `Failed to infer device type`) even when
-    # the install is fine.
-    "$command" run --no-sync --project "$project" python -c \
-        "import importlib.metadata, sys; print(importlib.metadata.version('vllm'))" >/dev/null 2>&1
+    registry_command_resolves "$command" || return 1
+    registry_vllm_project_usable "$project" "$command"
 }
 
 # Non-fatal GPU preflight: `vllm serve` needs a CUDA driver, while the
@@ -1573,6 +1754,7 @@ ensure_configured_log_dir
 install_ggs_shim
 
 if [[ "$SKIP_VLLM" != "true" ]]; then
+    ensure_vllm_project_dir "$SOURCE_DIR/vllm-runtime"
     echo "==> Checking vLLM ${VLLM_RELEASE_CHANNEL} release at ${VLLM_PROJECT_DIR}..."
     if [[ "$REINSTALL_VLLM" == "true" && -d "$VLLM_PROJECT_DIR/.venv" ]]; then
         echo "==> Removing $VLLM_PROJECT_DIR/.venv for a clean reinstall..."
@@ -1610,9 +1792,26 @@ if registry_requires_llama_cpp "$MODELS_FILE" && ! llama_server_ready; then
     exit 1
 fi
 if registry_requires_vllm "$MODELS_FILE" && ! registry_vllm_ready "$MODELS_FILE"; then
+    vllm_command_probe="$(registry_vllm_command "$MODELS_FILE")"
+    vllm_project_probe="$(registry_vllm_project "$MODELS_FILE")"
     echo "ERROR: registered Safetensors models require a working vLLM runtime." >&2
-    echo "       Re-run ./deploy.sh without --skip-vllm." >&2
+    echo "       vllm_command: $vllm_command_probe" >&2
+    echo "       vllm_project: $vllm_project_probe" >&2
+    if ! registry_command_resolves "$vllm_command_probe"; then
+        echo "       -> '$vllm_command_probe' cannot be executed here (is uv installed at that path?)." >&2
+    elif ! registry_project_ready "$vllm_project_probe"; then
+        echo "       -> no readable pyproject.toml under the vllm_project directory." >&2
+    else
+        echo "       -> the uv import probe for vllm failed; the env may be unsynced or broken." >&2
+    fi
+    echo "       Re-run ./deploy.sh without --skip-vllm (or with --reinstall-vllm)." >&2
     exit 1
+fi
+
+# The replacement runtime is set up and the registry resolves against it, so
+# any superseded in-tree venv can go. --skip-vllm keeps everything untouched.
+if [[ "$SKIP_VLLM" != "true" ]]; then
+    retire_legacy_vllm_runtime "$VLLM_PROJECT_DIR"
 fi
 
 write_systemd_unit

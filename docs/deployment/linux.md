@@ -13,7 +13,7 @@ gguf-switchboard is a **model router**; llama.cpp and vLLM perform inference. Th
 | **Linux** | Ubuntu/Debian for `deploy.sh` (`apt`). Other distros: install build deps yourself. |
 | **NVIDIA GPU + CUDA toolkit** | `nvcc` and the NVIDIA driver must be usable. CPU-only llama.cpp works but is slow. |
 | **llama.cpp** | Installed or updated by `./deploy.sh` into `/usr/local`; serves GGUF models. |
-| **vLLM** | Installed or updated by `./deploy.sh` in `/opt/gguf-switchboard/vllm-runtime`; serves Safetensors models. Verify with `/usr/local/bin/uv run --project /opt/gguf-switchboard/vllm-runtime python -c "import importlib.metadata; print(importlib.metadata.version('vllm'))"`. See the [official GPU installation guide](https://docs.vllm.ai/en/latest/getting_started/installation/gpu/) for non-default environments. |
+| **vLLM** | Installed or updated by `./deploy.sh` in `/opt/vllm`; serves Safetensors models. Verify with `/usr/local/bin/uv run --project /opt/vllm python -c "import importlib.metadata; print(importlib.metadata.version('vllm'))"`. See the [official GPU installation guide](https://docs.vllm.ai/en/latest/getting_started/installation/gpu/) for non-default environments. |
 | **Rust** | Installed automatically by `deploy.sh` if missing; otherwise [rustup](https://rustup.rs/). |
 | **Model weights** | Pulled separately after installation. GGUF defaults to `/var/lib/gguf-switchboard/models`; vLLM weights use the adjacent managed Safetensors directory. |
 
@@ -56,6 +56,16 @@ latest release allowed by `vllm-runtime/pyproject.toml` against PyPI on
 every deploy. Use `--skip-llama-cpp` or `--skip-vllm` to bypass even the
 corresponding update check.
 
+The runtime lives at `/opt/vllm` (a peer of `/opt/gguf-switchboard`, not a
+child of it, so the venv is never swept up by the project sync). Deploy seeds
+`pyproject.toml`/`uv.lock` there and leaves `.venv` to `uv`. Once that runtime
+passes its import probe, the superseded in-tree venv
+(`/opt/gguf-switchboard/vllm-runtime/.venv`) is deleted, mirroring the
+llama.cpp "replace, verify, then remove the old tree" behavior. A registry
+whose `vllm_project` no longer runs — deleted venv, old install path, literal
+`~/…` that the service cannot expand — is repointed at `/opt/vllm`; a working
+custom project is left alone.
+
 ### Environment variable overrides
 
 | Variable | Default | Description |
@@ -65,6 +75,7 @@ corresponding update check.
 | `SERVICE` | `gguf-switchboard` | systemd service name |
 | `LLAMA_RELEASE_CHANNEL` | `stable` | `stable` (semver tags) or `nightly` (build snapshots) |
 | `VLLM_RELEASE_CHANNEL` | `stable` | `stable` (locked `uv.lock` sync) or `nightly` (re-resolve vs PyPI) |
+| `VLLM_PROJECT_DIR` | `/opt/vllm` under `./deploy.sh` | vLLM uv project + venv location |
 | `SKIP_PULL` | `0` | Set `1` to skip `git pull` |
 | `SKIP_SERVICE` | `0` | Set `1` to skip systemd operations |
 | `FORCE_REBUILD` | `0` | Set `1` to rebuild llama.cpp even if the marker matches |

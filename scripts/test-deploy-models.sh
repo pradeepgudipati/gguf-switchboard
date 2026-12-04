@@ -103,7 +103,7 @@ test -x scripts/setup-vllm.sh
 test -f vllm-runtime/pyproject.toml
 grep -q 'UV_NO_MODIFY_PATH=1' scripts/setup-vllm.sh
 grep -q "include '/vllm-runtime/uv.lock'" deploy.sh
-grep -q "requires-python = \">=3.10,<3.13\"" vllm-runtime/pyproject.toml
+grep -q "requires-python = \">=3.11,<3.13\"" vllm-runtime/pyproject.toml
 test -f vllm-runtime/uv.lock
 
 GGUF_SWITCHBOARD_VLLM_LIB=1 source ./scripts/setup-vllm.sh
@@ -112,10 +112,29 @@ uv_log="$TMP/uv.log"
 cat >"$fake_uv" <<'EOF'
 #!/bin/sh
 printf '%s\n' "$*" >>"$UV_TEST_LOG"
-# The import probe is `uv run ... python -c "<script>"`; echo a version for it.
-if [ "${4:-}" = "python" ]; then
-  printf '%s\n' "uv/vllm test version"
-fi
+project=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--project" ]; then project="$arg"; fi
+  prev="$arg"
+done
+case "${1:-}" in
+  sync)
+    # Mirror uv materialising the environment so later probes can succeed.
+    if [ -n "$project" ]; then
+      mkdir -p "$project/.venv"
+      : >"$project/.venv/pyvenv.cfg"
+    fi
+    ;;
+  run)
+    # `--no-sync` does not repair a missing env; the probe must fail then.
+    if [ -z "$project" ] || [ ! -f "$project/.venv/pyvenv.cfg" ]; then
+      exit 1
+    fi
+    printf '%s\n' "uv/vllm test version"
+    ;;
+esac
+exit 0
 EOF
 chmod +x "$fake_uv"
 # Empty CUDA_VISIBLE_DEVICES exercises the warn_if_no_gpu path below.
@@ -141,7 +160,7 @@ grep -qx '/models.json' .gitignore
 grep -q 'models_file = "/opt/gguf-switchboard/models.toml"' config.example.toml
 grep -q 'models_dir = "/var/lib/gguf-switchboard/models"' models.example.toml
 grep -q 'vllm_command = "/usr/local/bin/uv"' models.example.toml
-grep -q 'vllm_project = "/opt/gguf-switchboard/vllm-runtime"' models.example.toml
+grep -q 'vllm_project = "/opt/vllm"' models.example.toml
 grep -q 'User=ggs' gguf-switchboard.service
 grep -q 'WorkingDirectory=/opt/gguf-switchboard' gguf-switchboard.service
 grep -q 'MODELS_DIR=/var/lib/gguf-switchboard/models' gguf-switchboard.service
@@ -164,27 +183,104 @@ test "$LLAMA_SERVER" = "/usr/local/bin/llama-server"
 test "$LLAMA_SOURCE_DIR" = "/opt/llama.cpp"
 
 custom_registry="$TMP/custom-vllm-defaults.toml"
-cat >"$custom_registry" <<'EOF'
+custom_uv="$TMP/custom/bin/uv"
+mkdir -p "$(dirname "$custom_uv")"
+cp "$fake_uv" "$custom_uv"
+chmod +x "$custom_uv"
+cat >"$custom_registry" <<EOF
 version = 1
 [defaults]
 models_dir = "/models"
-vllm_command = "/custom/bin/uv"
+vllm_command = "$custom_uv"
 host = "127.0.0.1"
 EOF
 DEPLOY_OWNER="$(id -un)"
 SERVICE_GROUP="$(id -gn)"
 UV_BIN="/usr/local/bin/uv"
-VLLM_PROJECT_DIR="/opt/gguf-switchboard/vllm-runtime"
+VLLM_PROJECT_DIR="/opt/vllm"
 configure_vllm_defaults "$custom_registry"
-grep -q '^vllm_command = "/custom/bin/uv"$' "$custom_registry"
-grep -q '^vllm_project = "/opt/gguf-switchboard/vllm-runtime"$' "$custom_registry"
+grep -q "^vllm_command = \"$custom_uv\"\$" "$custom_registry"
+grep -q '^vllm_project = "/opt/vllm"$' "$custom_registry"
 test "$(grep -c '^vllm_command[[:space:]]*=' "$custom_registry")" -eq 1
 test "$(grep -c '^vllm_project[[:space:]]*=' "$custom_registry")" -eq 1
 configure_vllm_defaults "$custom_registry"
 test "$(grep -c '^vllm_command[[:space:]]*=' "$custom_registry")" -eq 1
 test "$(grep -c '^vllm_project[[:space:]]*=' "$custom_registry")" -eq 1
-test "$(registry_vllm_command "$custom_registry")" = "/custom/bin/uv"
-test "$(registry_vllm_project "$custom_registry")" = "/opt/gguf-switchboard/vllm-runtime"
+test "$(registry_vllm_command "$custom_registry")" = "$custom_uv"
+test "$(registry_vllm_project "$custom_registry")" = "/opt/vllm"
+
+# A registry carried over from a previous install location is repaired: a dead
+# project path is repointed at the canonical runtime and a command nothing can
+# spawn is replaced by the deploy uv. Unrelated keys survive the rewrite.
+stale_registry="$TMP/stale-vllm-defaults.toml"
+cat >"$stale_registry" <<'EOF'
+[defaults]
+vllm_command = "uv-from-old-venv"
+vllm_project = "/opt/gguf-switchboard/vllm-runtime"
+host = "127.0.0.1"
+EOF
+UV_BIN="$fake_uv" VLLM_PROJECT_DIR="$test_vllm_project" \
+    configure_vllm_defaults "$stale_registry" >"$TMP/stale-fix.log"
+test "$(registry_vllm_command "$stale_registry")" = "$fake_uv"
+test "$(registry_vllm_project "$stale_registry")" = "$test_vllm_project"
+grep -q 'vllm_command does not run here' "$TMP/stale-fix.log"
+grep -q 'vllm_project is stale' "$TMP/stale-fix.log"
+grep -q '^host = "127.0.0.1"$' "$stale_registry"
+test "$(grep -c '^vllm_command[[:space:]]*=' "$stale_registry")" -eq 1
+test "$(grep -c '^vllm_project[[:space:]]*=' "$stale_registry")" -eq 1
+
+# `~/...` never resolves for the service (it spawns without a shell), so the
+# value is rewritten to the expanded absolute path instead of being kept.
+tilde_home="$TMP/tilde-home"
+mkdir -p "$tilde_home/vllm-runtime"
+cp vllm-runtime/pyproject.toml "$tilde_home/vllm-runtime/pyproject.toml"
+tilde_registry="$TMP/tilde-vllm-defaults.toml"
+cat >"$tilde_registry" <<'EOF'
+[defaults]
+vllm_project = "~/vllm-runtime"
+EOF
+HOME="$tilde_home" VLLM_PROJECT_DIR="/opt/vllm" configure_vllm_defaults "$tilde_registry"
+grep -qx "vllm_project = \"$tilde_home/vllm-runtime\"" "$tilde_registry"
+test "$(HOME="$tilde_home" registry_vllm_project "$tilde_registry")" = "$tilde_home/vllm-runtime"
+! grep -q '~/' "$tilde_registry"
+
+# pyproject.toml alone is not enough: an older install tree keeps its project
+# files after the venv is gone, so the import probe decides usability and the
+# registry is repointed at the runtime that actually works.
+dead_project="$TMP/dead-vllm-project"
+mkdir -p "$dead_project"
+cp vllm-runtime/pyproject.toml "$dead_project/pyproject.toml"
+dead_registry="$TMP/dead-vllm-defaults.toml"
+cat >"$dead_registry" <<EOF
+[defaults]
+vllm_command = "$fake_uv"
+vllm_project = "$dead_project"
+EOF
+UV_BIN="$fake_uv" VLLM_PROJECT_DIR="$test_vllm_project" \
+    configure_vllm_defaults "$dead_registry" >"$TMP/dead-fix.log"
+test "$(registry_vllm_project "$dead_registry")" = "$test_vllm_project"
+grep -q 'vllm_project is stale' "$TMP/dead-fix.log"
+
+# Legacy retirement mirrors llama.cpp: the superseded in-tree venv is deleted
+# only after the replacement passes its import probe, so a broken migration
+# always keeps a fallback.
+retire_root="$TMP/opt/gguf-switchboard"
+legacy_venv="$retire_root/vllm-runtime/.venv"
+mkdir -p "$legacy_venv"
+cp vllm-runtime/pyproject.toml "$retire_root/vllm-runtime/pyproject.toml"
+: >"$legacy_venv/pyvenv.cfg"
+broken_project="$TMP/broken-vllm-project"
+mkdir -p "$broken_project"
+cp vllm-runtime/pyproject.toml "$broken_project/pyproject.toml"
+INSTALL_DIR="$retire_root" UV_BIN="$fake_uv" \
+    retire_legacy_vllm_runtime "$broken_project" >"$TMP/retire-skip.log"
+test -f "$legacy_venv/pyvenv.cfg"
+grep -q 'keeping legacy vLLM venv' "$TMP/retire-skip.log"
+INSTALL_DIR="$retire_root" UV_BIN="$fake_uv" \
+    retire_legacy_vllm_runtime "$test_vllm_project" >"$TMP/retire.log"
+test ! -e "$legacy_venv"
+test -f "$retire_root/vllm-runtime/pyproject.toml"
+grep -q 'Removed' "$TMP/retire.log"
 
 custom_project_registry="$TMP/custom-vllm-project.toml"
 cat >"$custom_project_registry" <<'EOF'
@@ -296,9 +392,9 @@ registry_requires_llama_cpp "$gguf_only_registry"
 ! registry_requires_vllm "$gguf_only_registry"
 
 # README entry path: features, three-command installation, then details.
-top_features_line="$(grep -n '^## Top features$' README.md | cut -d: -f1)"
-installation_line="$(grep -n '^## Installation$' README.md | cut -d: -f1)"
-details_line="$(grep -n '^## Details$' README.md | cut -d: -f1)"
+top_features_line="$(grep -n '^## What makes this different$' README.md | cut -d: -f1)"
+installation_line="$(grep -n '^## Quick Start$' README.md | cut -d: -f1)"
+details_line="$(grep -n '^## Documentation$' README.md | cut -d: -f1)"
 test "$top_features_line" -lt "$installation_line"
 test "$installation_line" -lt "$details_line"
 grep -q '^git clone --branch main https://github.com/pradeepgudipati/gguf-switchboard.git$' README.md
@@ -334,7 +430,7 @@ test "$deployed_registry_line" -lt "$cwd_registry_line"
 
 # Ordering: stop → build → install binary → enable --now
 stop_line="$(grep -n 'systemctl stop gguf-switchboard' deploy.sh | head -1 | cut -d: -f1)"
-build_line="$(grep -n '^cargo build --release$' deploy.sh | head -1 | cut -d: -f1)"
+build_line="$(grep -n '[[:space:]]*cargo build --release$' deploy.sh | head -1 | cut -d: -f1)"
 install_line="$(grep -n 'install -o root -g root -m 755' deploy.sh | head -1 | cut -d: -f1)"
 enable_line="$(grep -n 'systemctl enable --now gguf-switchboard' deploy.sh | head -1 | cut -d: -f1)"
 test "$stop_line" -lt "$build_line"
@@ -355,14 +451,17 @@ grep -q 'staged="$(sudo mktemp /tmp/stray-models-XXXXXX.toml)"' deploy.sh
 grep -q 'sudo install -o "\$SERVICE_USER" -g "\$SERVICE_GROUP" -m 644 "\$stray" "\$staged"' deploy.sh
 grep -q 'FAILED: merge of $stray failed' deploy.sh
 grep -q 'could NOT be merged' deploy.sh
-grep -q 'if [[ "$merged" == "1" ]]' deploy.sh
+grep -qF 'if [[ "$merged" == "1" ]]' deploy.sh
 
 # Group activation: deploy offers (never forces) exec newgrp at the end,
 # after the service is healthy (never mid-deploy).
-offer_line="$(grep -n 'offer_group_activation' deploy.sh | head -1 | cut -d: -f1)"
+offer_line="$(grep -n 'offer_group_activation' deploy.sh | tail -1 | cut -d: -f1)"
 health_line="$(grep -n 'Deploy complete' deploy.sh | head -1 | cut -d: -f1)"
 test "$offer_line" -gt "$health_line"
-grep -q 'exec newgrp "$SERVICE_GROUP"' deploy.sh
+# The offer is a hint only: `exec newgrp` would drop the caller into a nested
+# subshell, so deploy prints the command and never runs it.
+! grep -q 'exec newgrp' deploy.sh
+grep -qF 'run: newgrp $SERVICE_GROUP' deploy.sh
 
 # Self-update safety: when git pull moves HEAD, the running (stale) script
 # must re-exec the fresh copy instead of continuing with buffered old code.

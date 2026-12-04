@@ -17,7 +17,7 @@ Default runtime paths after `deploy.sh`:
 | `/opt/gguf-switchboard/models.toml` | Model registry |
 | `/var/lib/gguf-switchboard/models/` | GGUF files |
 | `/var/lib/gguf-switchboard/logs/` | Daily-rotated JSON file logs (`gguf-switchboard.log.YYYY-MM-DD`; service-writable, stdout mirrors to journald) |
-| `/opt/gguf-switchboard/vllm-runtime/` | Managed uv/vLLM environment |
+| `/opt/vllm/` | Managed uv/vLLM environment |
 | `/usr/local/share/gguf-switchboard/llama-cpp-release` | Last successfully installed llama.cpp release tag; deploy defaults to semantic `vMAJOR.MINOR.PATCH` releases |
 | `/var/lib/gguf-switchboard/usage.db` | Token usage SQLite |
 | `/usr/local/bin/gguf-switchboard` | Binary (root-owned) |
@@ -84,7 +84,7 @@ context_size = 16384                          # Safe default for consumer GPUs; 
 ngl = 999                                     # Default -ngl (GPU layers)
 backend = "llama.cpp"
 vllm_command = "/usr/local/bin/uv"
-vllm_project = "/opt/gguf-switchboard/vllm-runtime"
+vllm_project = "/opt/vllm"
 
 auto_discover = true    # Also register any .gguf under models_dir not listed in [[models]]
 

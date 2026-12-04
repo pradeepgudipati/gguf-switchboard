@@ -4,7 +4,7 @@ set -euo pipefail
 
 UV_BIN="${UV_BIN:-/usr/local/bin/uv}"
 UV_INSTALL_URL="${UV_INSTALL_URL:-https://astral.sh/uv/install.sh}"
-VLLM_PROJECT_DIR="${VLLM_PROJECT_DIR:-/opt/gguf-switchboard/vllm-runtime}"
+VLLM_PROJECT_DIR="${VLLM_PROJECT_DIR:-/opt/vllm}"
 # Release channel, mirroring LLAMA_RELEASE_CHANNEL semantics:
 #   stable  Track the locked/stable vLLM release in uv.lock (default).
 #           Deploys sync --frozen and never chase PyPI.
