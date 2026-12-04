@@ -207,6 +207,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(command) = args.get(1)
         && !looks_like_config_path(command)
     {
+        if command == "register-all" {
+            return Err(cli_error(format!(
+                "unknown command '{command}' (did you mean 'ggs models register-all'?)"
+            )));
+        }
         return Err(cli_error(format!("unknown command '{command}'")));
     }
 

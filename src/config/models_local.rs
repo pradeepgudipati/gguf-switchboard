@@ -472,7 +472,9 @@ pub async fn cmd_list_local(args: &[String]) -> Result<(), Box<dyn Error>> {
         );
     }
     println!();
-    println!("Register with:  ggs models register [<#|name>...]  (or register-all for everything)");
+    println!(
+        "Register with:  ggs models register [<#|name>...]  (or `ggs models register-all` for everything)"
+    );
     println!("Delete one with:  ggs models delete <#|name> [--yes]");
     Ok(())
 }
@@ -512,7 +514,7 @@ pub async fn cmd_register_local(args: &[String]) -> Result<(), Box<dyn Error>> {
             .map_err(|m| m.replace("models delete", "models register"))?;
         if e.is_safetensors_dir {
             return Err(format!(
-                "models register: '{}' is a safetensors directory; use `ggs models pull vllm`",
+                "models register: '{}' is a safetensors directory; use `ggs models register-all` to register vLLM models",
                 e.path.display()
             )
             .into());
@@ -624,6 +626,9 @@ pub async fn cmd_register_all_local(args: &[String]) -> Result<(), Box<dyn Error
     let mut merged = ModelsRegistry::discover_with_merge(&dirs_str, existing.as_ref())?;
 
     // GGUF part: same known/retain logic as `models register` with no targets.
+    // vLLM-only entries carried over by `discover_with_merge` are always
+    // kept (they are in `known`, but belt-and-braces in case the file was
+    // normalized when a stale GGUF path was cleared).
     let known: Vec<(String, String)> = existing
         .iter()
         .flat_map(|r| {
@@ -635,6 +640,9 @@ pub async fn cmd_register_all_local(args: &[String]) -> Result<(), Box<dyn Error
     let mut added_gguf = Vec::new();
     merged.models.retain(|m| {
         if known.contains(&(m.alias.to_ascii_lowercase(), m.file.clone())) {
+            return true;
+        }
+        if m.file.is_empty() && m.vllm_file.as_deref().is_some_and(|s| !s.is_empty()) {
             return true;
         }
         let keep = resolve_model_path(&dirs, &m.file).is_ok();
@@ -672,13 +680,16 @@ pub async fn cmd_register_all_local(args: &[String]) -> Result<(), Box<dyn Error
             added_vllm.push(existing.alias.clone());
             continue;
         }
-        let used: std::collections::HashSet<String> =
-            merged.models.iter().map(|e| e.alias.clone()).collect();
-        if used.contains(&alias) {
+        let used: std::collections::HashSet<String> = merged
+            .models
+            .iter()
+            .map(|e| e.alias.to_ascii_lowercase())
+            .collect();
+        if used.contains(&alias.to_ascii_lowercase()) {
             let mut counter = 2;
             loop {
                 let candidate = format!("{alias}-{counter}");
-                if !used.contains(&candidate) {
+                if !used.contains(&candidate.to_ascii_lowercase()) {
                     alias = candidate;
                     break;
                 }

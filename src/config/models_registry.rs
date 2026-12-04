@@ -1423,6 +1423,22 @@ fn build_existing_file_map(
         .collect()
 }
 
+/// True when a stored vLLM source still points at something servable:
+/// a repo-only entry (no local dir) has nothing to validate, otherwise the
+/// local directory must still exist (absolute, or relative to a scan dir).
+fn vllm_source_present(models_dirs: &[PathBuf], entry: &RegistryEntry) -> bool {
+    match entry.vllm_file.as_deref().map(str::trim) {
+        None | Some("") => true,
+        Some(dir) => {
+            let path = Path::new(dir);
+            if path.is_absolute() {
+                return path.is_dir();
+            }
+            models_dirs.iter().any(|base| base.join(dir).is_dir())
+        }
+    }
+}
+
 impl ModelsRegistry {
     pub fn load(path: &str) -> Result<Self, RuntimeError> {
         if path.ends_with(".json") {
@@ -1557,6 +1573,10 @@ impl ModelsRegistry {
     /// `dirs` may be a single path or comma-separated list (e.g. `"/models,/data/gguf"`).
     /// When merging, entries are matched by normalized `file` path. Existing
     /// `alias`, `display_name`, `priority`, and `context_size` are preserved.
+    /// vLLM-only entries (`file` empty, `vllm_file`/`vllm_hf_repo` set) are
+    /// carried over when their local directory still exists (or when they are
+    /// repo-only with no local dir) — otherwise `register-all` and the server
+    /// rescan would wipe previously registered vLLM models.
     /// Ports are normalized into a consecutive internal range.
     /// Entries whose files are gone are dropped (including when the scan finds zero GGUFs).
     pub fn discover_with_merge(
@@ -1595,8 +1615,33 @@ impl ModelsRegistry {
         };
 
         if files.is_empty() {
-            if merge_from.is_some() {
-                // Drop missing: keep defaults/settings, clear models whose files are gone.
+            if let Some(existing) = merge_from {
+                // No GGUFs on disk: keep defaults/settings plus any vLLM-only
+                // entries whose directories still exist (repo-only entries
+                // have nothing to validate, so keep them too).
+                for entry in &existing.models {
+                    if entry.has_vllm_source()
+                        && vllm_source_present(&models_dirs, entry)
+                        && !registry
+                            .models
+                            .iter()
+                            .any(|m| m.alias.eq_ignore_ascii_case(&entry.alias))
+                    {
+                        let mut carried = entry.clone();
+                        if !carried.file.is_empty()
+                            && !resolve_model_path(&models_dirs, &carried.file)
+                                .map(|p| Path::new(&p).is_file())
+                                .unwrap_or(false)
+                        {
+                            carried.file = String::new();
+                        }
+                        registry.models.push(carried);
+                    }
+                }
+                dedupe_registry_entries(&mut registry.models);
+                assign_consecutive_ports(&mut registry.models, registry.defaults.base_port)?;
+                assign_default_priority(&mut registry, &models_dirs, merge_from);
+                normalize_priority_entries(&mut registry.models);
                 return Ok(registry);
             }
             return Err(RuntimeError::ConfigError(format!(
@@ -1680,6 +1725,59 @@ impl ModelsRegistry {
                 mtp: mtp_from_header(&path),
                 ..Default::default()
             });
+        }
+
+        // Preserve vLLM-only entries dropped by the GGUF-only scan above.
+        // Dual-source entries (same GGUF file) already carried their vLLM
+        // fields via `existing_by_file`; this handles the rest: entries with
+        // no GGUF file, or whose GGUF file vanished while vLLM survives.
+        if let Some(existing) = merge_from {
+            for entry in &existing.models {
+                if !entry.has_vllm_source() {
+                    continue;
+                }
+                if !entry.file.is_empty() {
+                    let key = normalize_file_key(&models_dirs, &entry.file);
+                    if registry.models.iter().any(|m| {
+                        !m.file.is_empty() && normalize_file_key(&models_dirs, &m.file) == key
+                    }) {
+                        continue; // dual-source already preserved
+                    }
+                }
+                let lower = entry.alias.to_ascii_lowercase();
+                if let Some(target) = registry
+                    .models
+                    .iter_mut()
+                    .find(|m| m.alias.to_ascii_lowercase() == lower)
+                {
+                    // Alias collision between a discovered GGUF and a stored
+                    // vLLM source: fold them into one dual-source entry rather
+                    // than forking two entries with the same alias.
+                    if target.vllm_file.is_none() && vllm_source_present(&models_dirs, entry) {
+                        target.vllm_file = entry.vllm_file.clone();
+                        if target.vllm_hf_repo.is_none() {
+                            target.vllm_hf_repo = entry.vllm_hf_repo.clone();
+                        }
+                        if target.min_vram_gb.is_none() {
+                            target.min_vram_gb = entry.min_vram_gb;
+                        }
+                    }
+                    continue;
+                }
+                if !vllm_source_present(&models_dirs, entry) {
+                    continue; // stale vLLM dir; don't resurrect it
+                }
+                let mut carried = entry.clone();
+                if !carried.file.is_empty()
+                    && !resolve_model_path(&models_dirs, &carried.file)
+                        .map(|p| Path::new(&p).is_file())
+                        .unwrap_or(false)
+                {
+                    carried.file = String::new();
+                }
+                used_aliases.insert(carried.alias.clone());
+                registry.models.push(carried);
+            }
         }
 
         dedupe_registry_entries(&mut registry.models);
@@ -3463,6 +3561,93 @@ mod tests {
                 .models
                 .iter()
                 .any(|entry| entry.alias == "qwen2.5-coder-7b")
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn discover_merge_preserves_vllm_only_entries() {
+        let dir = std::env::temp_dir().join("gguf-switchboard-merge-vllm-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_minimal_gguf(&dir.join("gemma-3-4b.gguf"), "gemma");
+        // A real vLLM model dir on disk (config.json + *.safetensors).
+        let vllm_dir = dir.join("Qwen__Qwen2.5-7B-Instruct");
+        std::fs::create_dir_all(&vllm_dir).unwrap();
+        std::fs::write(vllm_dir.join("config.json"), b"{}").unwrap();
+        std::fs::write(vllm_dir.join("model.safetensors"), vec![0u8; 1024]).unwrap();
+
+        let existing = ModelsRegistry {
+            version: 1,
+            defaults: RegistryDefaults {
+                models_dir: dir.to_string_lossy().into_owned(),
+                base_port: 9000,
+                ..RegistryDefaults::default()
+            },
+            auto_discover: true,
+            models: vec![
+                RegistryEntry {
+                    alias: "gemma-code".to_string(),
+                    file: "gemma-3-4b.gguf".to_string(),
+                    enabled: true,
+                    ..Default::default()
+                },
+                RegistryEntry {
+                    alias: "qwen2.5-7b-instruct".to_string(),
+                    file: String::new(),
+                    enabled: true,
+                    vllm_file: Some(vllm_dir.to_string_lossy().into_owned()),
+                    vllm_hf_repo: Some("Qwen/Qwen2.5-7B-Instruct".to_string()),
+                    ..Default::default()
+                },
+            ],
+        };
+
+        let merged =
+            ModelsRegistry::discover_with_merge(dir.to_str().unwrap(), Some(&existing)).unwrap();
+        assert!(
+            merged
+                .models
+                .iter()
+                .any(|e| e.alias == "qwen2.5-7b-instruct"),
+            "vLLM-only entries must survive discover_with_merge; got {:?}",
+            merged.models.iter().map(|e| &e.alias).collect::<Vec<_>>()
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn discover_merge_drops_vllm_entries_whose_dir_is_gone() {
+        let dir = std::env::temp_dir().join("gguf-switchboard-merge-vllm-stale-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_minimal_gguf(&dir.join("gemma-3-4b.gguf"), "gemma");
+
+        let existing = ModelsRegistry {
+            version: 1,
+            defaults: RegistryDefaults {
+                models_dir: dir.to_string_lossy().into_owned(),
+                base_port: 9000,
+                ..RegistryDefaults::default()
+            },
+            auto_discover: true,
+            models: vec![RegistryEntry {
+                alias: "gone-vllm".to_string(),
+                file: String::new(),
+                enabled: true,
+                vllm_file: Some("/nonexistent/vllm/Some__Model".to_string()),
+                ..Default::default()
+            }],
+        };
+
+        let merged =
+            ModelsRegistry::discover_with_merge(dir.to_str().unwrap(), Some(&existing)).unwrap();
+        assert!(
+            !merged.models.iter().any(|e| e.alias == "gone-vllm"),
+            "stale vLLM entries must be dropped; got {:?}",
+            merged.models.iter().map(|e| &e.alias).collect::<Vec<_>>()
         );
 
         std::fs::remove_dir_all(&dir).ok();
