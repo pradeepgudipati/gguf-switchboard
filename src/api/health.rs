@@ -113,6 +113,13 @@ pub async fn status(State(state): State<Arc<AppState>>) -> Json<StatusResponse> 
                 "display_name": cfg.as_ref().map(|c| c.display_name.as_str()).unwrap_or(""),
                 "backend": cfg.as_ref().map(|c| c.backend.as_str()).unwrap_or(""),
                 "priority": cfg.as_ref().map(|c| c.priority).unwrap_or(false),
+                "reduced": load_is_reduced(
+                    loaded.as_deref(),
+                    &id,
+                    cfg.as_ref()
+                        .and_then(|c| c.runtime_profile.as_ref())
+                        .map(|p| p.profile_source.as_str()),
+                ),
             })
         })
         .collect();
@@ -176,6 +183,11 @@ pub async fn status(State(state): State<Arc<AppState>>) -> Json<StatusResponse> 
     })
 }
 
+/// True when `id` is resident and was loaded below its planned size.
+fn load_is_reduced(loaded: Option<&str>, id: &str, profile_source: Option<&str>) -> bool {
+    loaded == Some(id) && profile_source == Some("auto-fit-reduced")
+}
+
 fn default_host_info() -> HostInfo {
     HostInfo {
         cpu_utilization_pct: 0,
@@ -183,5 +195,20 @@ fn default_host_info() -> HostInfo {
         memory_total_mb: 0,
         memory_used_mb: 0,
         memory_used_pct: 0,
+    }
+}
+
+#[cfg(test)]
+mod reduced_status_tests {
+    use super::load_is_reduced;
+
+    #[test]
+    fn only_the_loaded_model_with_a_reduced_profile_is_reduced() {
+        let reduced = Some("auto-fit-reduced");
+        assert!(load_is_reduced(Some("a"), "a", reduced));
+        assert!(!load_is_reduced(Some("b"), "a", reduced));
+        assert!(!load_is_reduced(None, "a", reduced));
+        assert!(!load_is_reduced(Some("a"), "a", Some("cached")));
+        assert!(!load_is_reduced(Some("a"), "a", None));
     }
 }

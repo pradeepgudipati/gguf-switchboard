@@ -43,8 +43,10 @@ gguf-switchboard forwards requests to the selected llama.cpp or vLLM process. Co
 | Logprobs | Untested | — |
 | Request cancellation | Not supported | — |
 | Batch API | Not supported | — |
+| MTP self-speculation | Supported for GGUF with a drafting head | Enabled at registration; `mtp = false` disables |
+| Context overflow | `400` | Backend message passed through |
 | Auto GPU layers (`auto_ngl`) | Supported | Opt-in: picks `-ngl` from free VRAM + GGUF size |
-| ModelFitPlanner | Supported for GGUF | Opt-in `[fit]` section: llama.cpp bounded fallback ladder with profile caching; vLLM uses a pre-launch VRAM weight-fit gate |
+| ModelFitPlanner | Supported for GGUF | On by default (`[fit]`): llama.cpp context sized from VRAM, three reduction levels, profile caching; vLLM uses a pre-launch VRAM weight-fit gate |
 | Memory-pressure eviction | Supported | Monitors system RAM; unloads at critical threshold |
 | OOM context fallback | Supported for GGUF | Auto-reduces llama.cpp `-c` on OOM-class failures down to `context_fallback_min` |
 | Idle priority model | Supported | Preferred model auto-loads after configurable idle timeout |

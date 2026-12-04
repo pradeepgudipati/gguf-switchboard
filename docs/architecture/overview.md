@@ -39,15 +39,14 @@ Client Request
 3. If model `Y` is loaded → drain `Y` → unload `Y` (frees VRAM) → load `X` → wait for health → forward; if `X` fails, `Y` is re-loaded (`switch_strategy = "load_first"` instead loads `X` next to `Y` and needs VRAM for both)
 4. After `idle_timeout` seconds with no requests, the priority model auto-loads
 
-**ModelFitPlanner** (opt-in, `[fit]` section in `config.toml`) plans llama.cpp/GGUF launches:
+**ModelFitPlanner** (on by default, `[fit]` section in `config.toml`) plans llama.cpp/GGUF launches:
 - Before every model load, inspects GPU topology / free VRAM, model metadata, and requested context
 - Produces a safe launch profile (context size, nGL, split mode, KV cache type)
 - On OOM, advances through a bounded degradation sequence instead of blindly retrying:
-  1. Requested context + default KV + auto-fit GPU
-  2. Requested context + Q8 KV + auto-fit GPU
-  3. 75% context + Q8 KV + auto-fit GPU
-  4. 50% context + Q8 KV + auto-fit GPU
-  5. 25% context + Q8 KV + reduced GPU offload
+  1. Planned: context sized to free VRAM, MTP when the model has a drafting head
+  2. Context 75%
+  3. Context 50% + `q8_0` KV
+  4. Minimum context + `q8_0` KV, MTP off, CPU layers only if the weights do not fit
 - Caches known-good profiles to `model-profiles.json` so subsequent loads skip the fallback ladder entirely
 - vLLM/Safetensors models use a weight-size VRAM fit gate and typed vLLM launch parameters; they do not use llama.cpp's nGL/KV fallback ladder
 

@@ -99,11 +99,7 @@ backend = "llama.cpp"
 
 Context size determines how many tokens the model can process at once. Larger context sizes require more VRAM.
 
-Default context size is set in `config.toml`:
-
-```toml
-vram_gb = 12
-```
+Context is sized from free VRAM at load; see [VRAM Management](../runtimes/vram-management.md).
 
 Per-model override in `models.toml`:
 

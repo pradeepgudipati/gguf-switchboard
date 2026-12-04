@@ -33,8 +33,8 @@ idle_timeout = 600
 default_backend = "llama.cpp"
 
 # GPU VRAM in GB — sizes per-model context (-c) when not set in models.toml
-# RTX 3060 = 12; lower if you share VRAM with a display or other apps
-vram_gb = 12
+# Detected from nvidia-smi; set only to override (e.g. to keep VRAM for other apps)
+# vram_gb = 12
 
 # Opt-in: pick -ngl at load from free VRAM (nvidia-smi or vram_gb) + GGUF size
 auto_ngl = false
@@ -47,7 +47,7 @@ models_file = "/opt/gguf-switchboard/models.toml"
 
 If `models_file` is omitted but a sibling `models.toml` exists next to your config, it is loaded automatically.
 
-See [Context size (`-c`)](#context-size-c) for how `vram_gb` affects per-model `-c` values.
+See [Context size (`-c`)](#context-size-c) for how per-model `-c` values are chosen.
 See [Auto GPU layers (`auto_ngl`)](#auto-gpu-layers-auto_ngl) for load-time `-ngl` heuristics.
 
 ### Logging (`[logging]`)
@@ -80,7 +80,7 @@ models_dir = "/models"                        # Root directory for GGUF files
 llama_server = "/usr/local/bin/llama-server"  # Backend binary (auto-detected on discover)
 host = "127.0.0.1"                            # llama-server bind host
 base_port = 18081                              # First internal model port; others increment from here
-context_size = 16384                          # Safe default for consumer GPUs; raise if you have VRAM headroom
+# context_size is normally left out: it is sized from free VRAM at load
 ngl = 999                                     # Default -ngl (GPU layers)
 backend = "llama.cpp"
 vllm_command = "/usr/local/bin/uv"
@@ -96,7 +96,7 @@ kind = "chat"             # chat | coder | vision | embedding (inferred when omi
 enabled = true            # false = hide from /v1/models and scheduling
 priority = true           # Auto-load after idle_timeout (only one should be true)
 # port = 18081            # Internal assigned port; refresh normalizes the sequence
-# context_size = 32768    # Override VRAM-based default from config.toml vram_gb (optional)
+# context_size = 32768    # Pin the context instead of sizing it from free VRAM (optional)
 # ngl = 40                # Pin GPU layers (disables auto_ngl for this model)
 # description = "..."     # Optional blurb for /v1/models + Swagger (or run sync-hf-metadata)
 # max_context_length = 131072  # Model max context from HF/GGUF metadata
@@ -134,7 +134,7 @@ The CLI writes these fields with `ggs models pull vllm <repo>`. One entry may al
 | `defaults.vllm_command` | System-visible `uv` executable used to run vLLM |
 | `defaults.vllm_project` | Isolated uv project containing the managed vLLM installation |
 | `defaults.base_port` | Starting port; model at index *N* uses `base_port + N` unless `port` is set |
-| `defaults.context_size` | Fallback/ceiling context window when `vram_gb` heuristics do not apply (default `16384`; raise for 24 GB+ GPUs) |
+| `defaults.context_size` | Fallback context, used only when it cannot be sized from VRAM (default `16384`) |
 | `auto_discover` | When `true`, any `.gguf` under `models_dir` not listed in `[[models]]` is registered at runtime |
 | `[[models]].alias` | Short id used in API requests (`model` field) |
 | `[[models]].file` | GGUF filename relative to `models_dir`, or absolute path |
@@ -463,7 +463,7 @@ bind = "0.0.0.0:9090"        # Address to listen on
 startup_timeout = 60           # Max seconds to wait for model health
 idle_timeout = 600             # Seconds before priority model auto-loads
 default_backend = "llama.cpp"  # Default backend engine
-vram_gb = 12                   # GPU VRAM for context sizing (see models.toml path)
+# vram_gb = 12                 # optional override of the detected GPU VRAM
 
 [models.local-gemma-code]
 backend = "llama.cpp"
@@ -504,7 +504,7 @@ priority = false
 | `startup_timeout` | Seconds to wait for a backend to become healthy |
 | `idle_timeout` | Seconds of inactivity before the priority model loads |
 | `default_backend` | Fallback backend engine name |
-| `vram_gb` | Assumed GPU capacity in GB — heuristic for per-model `-c` when not set in `models.toml` (default: `12` for RTX 3060); also VRAM fallback when `auto_ngl` cannot query `nvidia-smi` |
+| `vram_gb` | Optional override of GPU capacity in GB. Unset: the sum of all GPUs reported by `nvidia-smi`, or 12 with a warning when none can be queried. A value also caps what the fit planner may use (for vLLM, never below half of the physical VRAM) |
 | `auto_ngl` | When `true`, pick `-ngl` at load from free VRAM + GGUF size (default: `false`) |
 | `models_file` | Path to model registry (`models.toml` or `models.json`) |
 | `models.<id>.backend` | Engine type (`llama.cpp` or `vllm`) |
@@ -527,26 +527,13 @@ priority = false
 
 ### Context size (`-c`)
 
-Per-model context is chosen in this order:
+For `llama.cpp` chat models in the registry, with the fit planner on (the default):
 
-1. `context_size` on the `[[models]]` entry (explicit override)
-2. **Capacity heuristic** from `vram_gb` in `config.toml` (default `12`) using model file size and kind
-3. `defaults.context_size` in `models.toml` as the ceiling/fallback (bundled default **`16384`** — raise to `32768` or `65536` in `models.toml` if you have spare VRAM)
+1. `context_size` on the `[[models]]` entry, or a context flag in `extra_args`, is the starting value.
+2. Otherwise the planner picks the largest context where the weights, KV cache, draft context (MTP) and reserve fit in free VRAM, capped at the model's own maximum and never below 4096 or the entry's `ctx` floor.
+3. When the KV shape cannot be read from the GGUF, or the weights alone do not fit, a size-based default is used, bounded by `defaults.context_size`.
 
-```toml
-# config.toml — set to your GPU VRAM (RTX 3060 = 12)
-vram_gb = 12
-```
-
-Typical results with `vram_gb = 12` (when `context_size` is not set per model):
-
-| Model class | Suggested `-c` |
-|-------------|----------------|
-| Embedding | 8192 |
-| 8B chat (Q4, ~5 GB file) | 32768 |
-| 30B MoE / large GGUF (≥12 GB file) | 16384 |
-
-Explicit `context_size` on a `[[models]]` entry always wins. Inline `[models.*]` blocks in `config.toml` use whatever `-c` you set in `args` directly.
+A reduced load (see below) can lower the context for that load only. Inline `[models.*]` blocks in `config.toml` use whatever `-c` you set in `args` directly.
 
 **After changing `-c`**, restart the runtime (or trigger a model reload) so `llama-server` picks up the new value:
 
@@ -579,17 +566,17 @@ If the file fits in usable VRAM, all layers go on GPU; otherwise `-ngl` is scale
 ```toml
 # config.toml
 auto_ngl = true
-vram_gb = 12   # fallback when nvidia-smi is missing
+# vram_gb = 12 # set this when nvidia-smi is missing
 ```
 
 ### ModelFitPlanner (`[fit]` section)
 
-An opt-in hardware-aware preflight planner that inspects GPU topology, free VRAM, and model metadata before every load to produce a safe launch profile. On OOM, it advances through a bounded fallback ladder instead of blindly retrying.
+A hardware-aware preflight planner, on by default, that inspects GPU topology, free VRAM, and model metadata before each registry model load. A configuration that does not fit is reduced automatically instead of failing at once.
 
 ```toml
 # config.toml
 [fit]
-enabled = false          # opt-in (default: false)
+enabled = true           # default; false turns sizing and reduction off
 vram_reserve_mb = 2048   # safety headroom subtracted from free VRAM (MB)
 multi_gpu = "auto"       # "auto" detects GPUs and computes tensor-split from free VRAM
 split_mode = "layer"     # "layer" (recommended), "row", or "none"
@@ -599,22 +586,30 @@ cache_profiles = true    # persist successful profiles to model-profiles.json
 
 | Field | Description |
 |-------|-------------|
-| `fit.enabled` | When `true`, the planner runs before every model load to produce safe launch params. Default `false`. |
+| `fit.enabled` | When `true`, the planner runs before every model load to produce safe launch params. Default `true`. |
 | `fit.vram_reserve_mb` | MB of free VRAM reserved for KV cache and overhead. Default `2048`. |
 | `fit.multi_gpu` | Multi-GPU strategy: `"auto"` detects GPUs and computes tensor-split from free VRAM. Default `"auto"`. |
 | `fit.split_mode` | GPU split mode for multi-GPU: `"layer"` (recommended), `"row"`, or `"none"`. Default `"layer"`. |
 | `fit.max_attempts` | Maximum fallback ladder attempts before giving up. Default `5`. |
 | `fit.cache_profiles` | When `true`, successful load profiles are persisted to `/var/lib/gguf-switchboard/model-profiles.json` so subsequent loads skip the fallback ladder entirely. Default `true`. |
 
-When `fit.enabled = true`, the planner produces a `FitPlan` with context size, nGL, split mode, and KV cache type. On OOM, it advances through a bounded degradation sequence:
+The planned launch is tried first. If it fails for lack of memory or times out, up to three reductions follow:
 
-1. Requested context + default KV + auto-fit GPU
-2. Requested context + Q8 KV + auto-fit GPU
-3. 75% context + Q8 KV + auto-fit GPU
-4. 50% context + Q8 KV + auto-fit GPU
-5. 25% context + Q8 KV + reduced GPU offload
+| Level | Change |
+|-------|--------|
+| 1 | Context at 75% of planned |
+| 2 | Context at 50%, KV cache `q8_0` |
+| 3 | Minimum context, `q8_0` KV, MTP off, and layers moved to CPU only if the weights still do not fit |
 
-The minimum context is clamped to 4096. Cached profiles (`model-profiles.json`) let subsequent loads skip the ladder entirely when the same model + context combination has been loaded successfully before.
+A level that cannot possibly fit is skipped. A reduced load logs a warning and reports `reduced: true` on `/status` (and `profile_source: "auto-fit-reduced"` on the runtime endpoint); it is never written to `models.toml`, and the next load tries full size again. If level 3 fails, the load fails with a message saying what was tried and what to change. Embedding, reranker and vLLM models keep their own planning (`max_attempts` applies there).
+
+### Multi-token prediction (MTP)
+
+When a GGUF contains a drafting head, registration records `mtp = true` on the entry (existing entries get it on the next rescan), and the model launches with `--spec-type draft-mtp --spec-draft-n-max 3 --parallel 1 -fa on`. Flags in `extra_args` win. Set `mtp = false` on the entry to turn it off. If `llama-server` rejects MTP, the model is retried once without it.
+
+### Speed, VRAM and context errors
+
+`/metrics` exports, per `model`: `gguf_model_tokens_per_second`, `gguf_model_draft_acceptance_ratio`, `gguf_model_context_size` and `gguf_model_vram_used_mb` (the last two are set for fit-planner loads). Startup logs the detected GPUs and warns for models whose weights do not fit. A prompt longer than the context returns `400` with the backend's message.
 
 **Overrides:** Per-model `ngl` or `-ngl` in `extra_args` pins GPU layers and disables auto-fitting for that model. `context_size` on a `[[models]]` entry also overrides the planner's context recommendation.
 

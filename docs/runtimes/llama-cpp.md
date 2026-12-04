@@ -43,11 +43,7 @@ backend = "llama.cpp"
 
 Context size determines how many tokens the model can process at once. Larger context sizes require more VRAM.
 
-Default context size is set in `config.toml` based on `vram_gb`:
-
-```toml
-vram_gb = 12
-```
+Context is sized from free VRAM at load; see [VRAM Management](vram-management.md). A per-model value pins the starting point.
 
 Per-model override in `models.toml`:
 
@@ -77,11 +73,11 @@ extra_args = ["--jinja", "--chat-template-file", "/path/to/template.jinja"]
 
 ## ModelFitPlanner
 
-The ModelFitPlanner (opt-in, `[fit]` section in `config.toml`) plans llama.cpp launches:
+The ModelFitPlanner (on by default, `[fit]` section in `config.toml`) plans llama.cpp launches:
 
 - Before every model load, inspects GPU topology / free VRAM, model metadata, and requested context
 - Produces a safe launch profile (context size, nGL, split mode, KV cache type)
-- On OOM, advances through a bounded degradation sequence
+- When a load does not fit, reduces it in three levels
 
 See [VRAM Management](vram-management.md) for details.
 

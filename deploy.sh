@@ -554,7 +554,6 @@ bind = "0.0.0.0:9090"
 startup_timeout = 60
 idle_timeout = 600
 default_backend = "llama.cpp"
-vram_gb = 12
 auto_ngl = false
 switch_drain_timeout_secs = 120
 priority_autoload = false
@@ -836,7 +835,6 @@ models_dir = "${MODELS_DIR}"
 llama_server = "${LLAMA_SERVER}"
 host = "127.0.0.1"
 base_port = 18081
-context_size = 16384
 ngl = 999
 backend = "llama.cpp"
 EOF
@@ -1504,6 +1502,8 @@ SOURCE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SOURCE_DIR"
 
 GGUF_SWITCHBOARD_VLLM_LIB=1 source "$SOURCE_DIR/scripts/setup-vllm.sh"
+# shellcheck source=scripts/config-migrate-lib.sh
+source "$SOURCE_DIR/scripts/config-migrate-lib.sh"
 
 REFRESH_MODELS=false
 SKIP_PULL=false
@@ -1868,6 +1868,15 @@ else
 fi
 
 configure_vllm_defaults "$MODELS_FILE"
+
+# Drop values earlier deploys wrote. vram_gb stays when no GPU can be queried.
+if nvidia-smi -L >/dev/null 2>&1; then
+    MIGRATE_SUDO=sudo migrate_vram_gb "$CONFIG_FILE"
+fi
+MIGRATE_SUDO=sudo migrate_default_context "$MODELS_FILE"
+if MIGRATE_SUDO=sudo fit_explicitly_disabled "$CONFIG_FILE"; then
+    echo "==> Note: [fit] enabled = false in $CONFIG_FILE; automatic context sizing and load reduction stay off."
+fi
 
 if registry_requires_llama_cpp "$MODELS_FILE" && ! llama_server_ready; then
     echo "ERROR: registered GGUF models require a working $LLAMA_SERVER." >&2
