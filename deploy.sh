@@ -1465,6 +1465,26 @@ print_current_deployment_summary() {
         "$model_count" "$service_status"
 }
 
+# swagger-ui-overrides/ is embedded by the build script of the
+# utoipa-swagger-ui dependency, which cargo does not re-run when those files
+# change (our own build.rs `rerun-if-changed` only covers this crate). Without
+# this, an incremental build serves stale pages and 404s on new ones. Clean
+# that one crate, and only when the files differ from the last build: a forced
+# clean would cost every deploy a dependency rebuild.
+refresh_swagger_embed() {
+    local overrides="$1/swagger-ui-overrides"
+    local stamp="$1/target/release/.swagger-ui-overrides.sha256"
+    local current
+    current="$(cd "$overrides" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum)"
+    if [[ -f "$stamp" && "$(cat "$stamp")" == "$current" ]]; then
+        return 0
+    fi
+    echo "==> Swagger UI files changed; rebuilding the embedded copy..."
+    (cd "$1" && cargo clean --release -p utoipa-swagger-ui)
+    mkdir -p "${stamp%/*}"
+    printf '%s\n' "$current" >"$stamp"
+}
+
 in_repo() {
     [[ -f "$1/Cargo.toml" ]] && grep -q 'name = "gguf-switchboard"' "$1/Cargo.toml" 2>/dev/null
 }
@@ -1789,11 +1809,6 @@ if [[ -d "${SOURCE_DIR}/target" ]]; then
         sudo rm -rf "${SOURCE_DIR}/target"
     fi
 fi
-# NOTE: no `cargo clean -p utoipa-swagger-ui` here on purpose. Nothing
-# consumes SWAGGER_UI_OVERWRITE_FOLDER at build time and build.rs already
-# declares `rerun-if-changed=swagger-ui-overrides/`, so cargo's own
-# fingerprinting rebuilds exactly when needed. The forced clean made every
-# deploy pay for a full swagger-dependency rebuild + LTO relink.
 # Skip rebuild AND reinstall when the installed binary was already built from
 # the current source HEAD and a cached artifact exists. Freshness is tracked
 # by commit, not package version: same-version commits (the common case) must
@@ -1816,6 +1831,7 @@ fi
 if [[ "$SKIP_GGS_INSTALL" == "true" && "$BINARY_IS_FRESH" == "true" ]]; then
     echo "==> Installed binary already built from HEAD ($head_now); skipping rebuild."
 else
+    refresh_swagger_embed "$SOURCE_DIR"
     cargo build --release
     echo "==> Installing binary → $BIN..."
     sudo install -o root -g root -m 755 \

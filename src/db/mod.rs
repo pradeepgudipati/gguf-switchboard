@@ -27,6 +27,60 @@ const THROUGHPUT_MIN_RECENT_SAMPLES: usize = 3;
 const THROUGHPUT_MIN_COMPLETION_TOKENS: u32 = 16;
 const THROUGHPUT_MIN_ELAPSED_SECS: f64 = 0.05;
 
+/// How long per-request HTTP outcomes (status + latency) are retained.
+pub const OUTCOME_RETENTION_DAYS: i64 = 30;
+
+/// One time bucket of the metrics series. Empty buckets are zero-filled so
+/// charts get a continuous x axis.
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+pub struct SeriesPoint {
+    /// Bucket start, Unix seconds (UTC).
+    pub t: i64,
+    /// Recorded inference requests (token_usage rows) in the bucket.
+    pub requests: i64,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    /// Median generation tokens/second of the bucket's samples; `null` when none.
+    pub tokens_per_sec: Option<f64>,
+    pub tps_samples: i64,
+    /// HTTP requests to inference endpoints (all models) in the bucket.
+    pub http_requests: i64,
+    /// Of those, responses with status >= 400.
+    pub errors: i64,
+}
+
+/// Per-model rollup over a window.
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+pub struct ModelMetricsSummary {
+    pub model: String,
+    pub requests: i64,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    /// Median generation tokens/second; `null` when no samples in the window.
+    pub tokens_per_sec: Option<f64>,
+    pub tps_samples: i64,
+}
+
+/// Whole-window rollup returned by `/v1/metrics/summary`.
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+pub struct MetricsSummary {
+    pub window_secs: i64,
+    pub requests: i64,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    /// Median generation tokens/second over every sample of every model;
+    /// `null` when no samples in the window.
+    pub tokens_per_sec: Option<f64>,
+    pub tps_samples: i64,
+    pub http_requests: i64,
+    pub errors: i64,
+    /// `errors / http_requests`, 0 when there were no requests.
+    pub error_rate: f64,
+    pub latency_ms_p50: Option<f64>,
+    pub latency_ms_p95: Option<f64>,
+    pub per_model: Vec<ModelMetricsSummary>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct TokenUsageRecord {
     pub id: i64,
@@ -96,6 +150,16 @@ fn median(values: &mut [f64]) -> f64 {
     }
 }
 
+/// Nearest-rank percentile of an unsorted slice; `None` when empty.
+fn percentile(values: &mut [f64], pct: f64) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let rank = ((pct / 100.0) * values.len() as f64).ceil() as usize;
+    Some(values[rank.clamp(1, values.len()) - 1])
+}
+
 impl TokenDb {
     pub fn open(path: &Path) -> Result<Self, RuntimeError> {
         let conn = Connection::open(path).map_err(|e| {
@@ -131,6 +195,17 @@ impl TokenDb {
 
             CREATE INDEX IF NOT EXISTS idx_model_throughput_model_ts
                 ON model_throughput(model, timestamp);
+
+            CREATE TABLE IF NOT EXISTS request_outcomes (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp   TEXT NOT NULL,
+                endpoint    TEXT NOT NULL,
+                status      INTEGER NOT NULL,
+                latency_ms  INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_request_outcomes_ts
+                ON request_outcomes(timestamp);
             ",
         )
         .map_err(|e| {
@@ -147,6 +222,11 @@ impl TokenDb {
         if pruned > 0 {
             info!(pruned, "Pruned expired model_throughput rows on open");
         }
+        let outcome_cutoff = (Utc::now() - Duration::days(OUTCOME_RETENTION_DAYS)).to_rfc3339();
+        let _ = conn.execute(
+            "DELETE FROM request_outcomes WHERE timestamp < ?1",
+            rusqlite::params![outcome_cutoff],
+        );
 
         info!(path = %path.display(), "Token usage database opened");
         Ok(Self {
@@ -369,6 +449,286 @@ impl TokenDb {
             });
         }
         Ok(points)
+    }
+
+    /// Record the HTTP outcome of one inference-endpoint request. `latency_ms`
+    /// is total time for non-streaming responses and time-to-headers for SSE.
+    /// Errors are swallowed by callers — metrics must never fail a request.
+    pub fn record_outcome(
+        &self,
+        endpoint: &str,
+        status: u16,
+        latency_ms: u64,
+    ) -> Result<(), RuntimeError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| RuntimeError::InternalError(format!("Database lock poisoned: {e}")))?;
+        let now = Utc::now();
+        conn.execute(
+            "INSERT INTO request_outcomes (timestamp, endpoint, status, latency_ms)
+             VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![now.to_rfc3339(), endpoint, status, latency_ms as i64],
+        )
+        .map_err(|e| RuntimeError::InternalError(format!("Failed to record outcome: {e}")))?;
+        if conn.last_insert_rowid() % 256 == 0 {
+            let cutoff = (now - Duration::days(OUTCOME_RETENTION_DAYS)).to_rfc3339();
+            let _ = conn.execute(
+                "DELETE FROM request_outcomes WHERE timestamp < ?1",
+                rusqlite::params![cutoff],
+            );
+        }
+        Ok(())
+    }
+
+    /// Time series over the last `window_secs`, grouped into `bucket_secs`
+    /// buckets (oldest first, zero-filled). `model` filters tokens and
+    /// throughput; HTTP outcomes carry no model and are always global.
+    pub fn metrics_series(
+        &self,
+        window_secs: i64,
+        bucket_secs: i64,
+        model: Option<&str>,
+    ) -> Result<Vec<SeriesPoint>, RuntimeError> {
+        let window_secs = window_secs.max(60);
+        let bucket_secs = bucket_secs.clamp(10, window_secs);
+        let now = Utc::now();
+        let start = ((now.timestamp() - window_secs) / bucket_secs) * bucket_secs;
+        let end = (now.timestamp() / bucket_secs) * bucket_secs;
+        let cutoff = chrono::DateTime::from_timestamp(start, 0)
+            .unwrap_or(now)
+            .to_rfc3339();
+
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| RuntimeError::InternalError(format!("Database lock poisoned: {e}")))?;
+        let err = |what: &str, e: rusqlite::Error| {
+            RuntimeError::InternalError(format!("metrics series ({what}): {e}"))
+        };
+
+        let mut points: std::collections::BTreeMap<i64, SeriesPoint> =
+            std::collections::BTreeMap::new();
+        let mut t = start;
+        while t <= end {
+            points.insert(
+                t,
+                SeriesPoint {
+                    t,
+                    requests: 0,
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    tokens_per_sec: None,
+                    tps_samples: 0,
+                    http_requests: 0,
+                    errors: 0,
+                },
+            );
+            t += bucket_secs;
+        }
+
+        // Tokens / request counts.
+        let mut stmt = conn
+            .prepare(
+                "SELECT CAST(strftime('%s', timestamp) AS INTEGER) / ?1 * ?1 AS b,
+                        COUNT(*), COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0)
+                 FROM token_usage
+                 WHERE timestamp >= ?2 AND (?3 IS NULL OR model = ?3)
+                 GROUP BY b",
+            )
+            .map_err(|e| err("tokens prepare", e))?;
+        let rows = stmt
+            .query_map(rusqlite::params![bucket_secs, cutoff, model], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            })
+            .map_err(|e| err("tokens query", e))?;
+        for row in rows {
+            let (b, n, p, c) = row.map_err(|e| err("tokens row", e))?;
+            if let Some(pt) = points.get_mut(&b) {
+                pt.requests = n;
+                pt.prompt_tokens = p;
+                pt.completion_tokens = c;
+            }
+        }
+        drop(stmt);
+
+        // Throughput samples → per-bucket median.
+        let mut stmt = conn
+            .prepare(
+                "SELECT CAST(strftime('%s', timestamp) AS INTEGER) / ?1 * ?1 AS b, tokens_per_second
+                 FROM model_throughput
+                 WHERE timestamp >= ?2 AND (?3 IS NULL OR model = ?3)",
+            )
+            .map_err(|e| err("tps prepare", e))?;
+        let rows = stmt
+            .query_map(rusqlite::params![bucket_secs, cutoff, model], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?))
+            })
+            .map_err(|e| err("tps query", e))?;
+        let mut tps: std::collections::HashMap<i64, Vec<f64>> = std::collections::HashMap::new();
+        for row in rows {
+            let (b, v) = row.map_err(|e| err("tps row", e))?;
+            tps.entry(b).or_default().push(v);
+        }
+        drop(stmt);
+        for (b, mut vals) in tps {
+            if let Some(pt) = points.get_mut(&b) {
+                pt.tps_samples = vals.len() as i64;
+                pt.tokens_per_sec = Some(median(&mut vals));
+            }
+        }
+
+        // HTTP outcomes (global).
+        let mut stmt = conn
+            .prepare(
+                "SELECT CAST(strftime('%s', timestamp) AS INTEGER) / ?1 * ?1 AS b,
+                        COUNT(*), COALESCE(SUM(status >= 400), 0)
+                 FROM request_outcomes
+                 WHERE timestamp >= ?2
+                 GROUP BY b",
+            )
+            .map_err(|e| err("outcomes prepare", e))?;
+        let rows = stmt
+            .query_map(rusqlite::params![bucket_secs, cutoff], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(|e| err("outcomes query", e))?;
+        for row in rows {
+            let (b, n, e) = row.map_err(|e| err("outcomes row", e))?;
+            if let Some(pt) = points.get_mut(&b) {
+                pt.http_requests = n;
+                pt.errors = e;
+            }
+        }
+
+        Ok(points.into_values().collect())
+    }
+
+    /// Rollup over the last `window_secs`: totals, error rate, latency
+    /// percentiles and a per-model breakdown (busiest model first).
+    pub fn metrics_summary(&self, window_secs: i64) -> Result<MetricsSummary, RuntimeError> {
+        let window_secs = window_secs.max(60);
+        let cutoff = (Utc::now() - Duration::seconds(window_secs)).to_rfc3339();
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| RuntimeError::InternalError(format!("Database lock poisoned: {e}")))?;
+        let err = |what: &str, e: rusqlite::Error| {
+            RuntimeError::InternalError(format!("metrics summary ({what}): {e}"))
+        };
+
+        let mut per_model: Vec<ModelMetricsSummary> = Vec::new();
+        let mut all_tps: Vec<f64> = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT model, COUNT(*), COALESCE(SUM(prompt_tokens), 0),
+                            COALESCE(SUM(completion_tokens), 0)
+                     FROM token_usage WHERE timestamp >= ?1
+                     GROUP BY model ORDER BY COUNT(*) DESC, model ASC",
+                )
+                .map_err(|e| err("models prepare", e))?;
+            let rows = stmt
+                .query_map(rusqlite::params![cutoff], |r| {
+                    Ok(ModelMetricsSummary {
+                        model: r.get(0)?,
+                        requests: r.get(1)?,
+                        prompt_tokens: r.get(2)?,
+                        completion_tokens: r.get(3)?,
+                        tokens_per_sec: None,
+                        tps_samples: 0,
+                    })
+                })
+                .map_err(|e| err("models query", e))?;
+            for row in rows {
+                per_model.push(row.map_err(|e| err("models row", e))?);
+            }
+        }
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT model, tokens_per_second FROM model_throughput WHERE timestamp >= ?1",
+                )
+                .map_err(|e| err("tps prepare", e))?;
+            let rows = stmt
+                .query_map(rusqlite::params![cutoff], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
+                })
+                .map_err(|e| err("tps query", e))?;
+            let mut by_model: HashMap<String, Vec<f64>> = HashMap::new();
+            for row in rows {
+                let (m, v) = row.map_err(|e| err("tps row", e))?;
+                by_model.entry(m).or_default().push(v);
+                all_tps.push(v);
+            }
+            for (m, mut vals) in by_model {
+                let stat = (vals.len() as i64, median(&mut vals));
+                match per_model.iter_mut().find(|x| x.model == m) {
+                    Some(x) => {
+                        x.tps_samples = stat.0;
+                        x.tokens_per_sec = Some(stat.1);
+                    }
+                    None => per_model.push(ModelMetricsSummary {
+                        model: m,
+                        requests: 0,
+                        prompt_tokens: 0,
+                        completion_tokens: 0,
+                        tokens_per_sec: Some(stat.1),
+                        tps_samples: stat.0,
+                    }),
+                }
+            }
+        }
+
+        let mut latencies: Vec<f64> = Vec::new();
+        let mut http_requests = 0i64;
+        let mut errors = 0i64;
+        {
+            let mut stmt = conn
+                .prepare("SELECT status, latency_ms FROM request_outcomes WHERE timestamp >= ?1")
+                .map_err(|e| err("outcomes prepare", e))?;
+            let rows = stmt
+                .query_map(rusqlite::params![cutoff], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+                })
+                .map_err(|e| err("outcomes query", e))?;
+            for row in rows {
+                let (status, ms) = row.map_err(|e| err("outcomes row", e))?;
+                http_requests += 1;
+                if status >= 400 {
+                    errors += 1;
+                }
+                latencies.push(ms as f64);
+            }
+        }
+
+        Ok(MetricsSummary {
+            window_secs,
+            requests: per_model.iter().map(|m| m.requests).sum(),
+            prompt_tokens: per_model.iter().map(|m| m.prompt_tokens).sum(),
+            completion_tokens: per_model.iter().map(|m| m.completion_tokens).sum(),
+            tps_samples: all_tps.len() as i64,
+            tokens_per_sec: (!all_tps.is_empty()).then(|| median(&mut all_tps)),
+            http_requests,
+            errors,
+            error_rate: if http_requests > 0 {
+                errors as f64 / http_requests as f64
+            } else {
+                0.0
+            },
+            latency_ms_p50: percentile(&mut latencies, 50.0),
+            latency_ms_p95: percentile(&mut latencies, 95.0),
+            per_model,
+        })
     }
 
     pub fn get_usage_stats(&self) -> Result<UsageStats, RuntimeError> {
@@ -621,5 +981,135 @@ mod throughput_tests {
             .query_row("SELECT COUNT(*) FROM model_throughput", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 1);
+    }
+}
+
+#[cfg(test)]
+mod metrics_series_tests {
+    use super::*;
+    use rusqlite::params;
+
+    fn db() -> (TokenDb, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = TokenDb::open(&dir.path().join("series.db")).unwrap();
+        (db, dir)
+    }
+
+    fn usage_at(db: &TokenDb, model: &str, ts: chrono::DateTime<Utc>, p: i64, c: i64) {
+        let conn = db.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO token_usage (timestamp, model, endpoint, prompt_tokens, completion_tokens, total_tokens)
+             VALUES (?1, ?2, '/v1/chat/completions', ?3, ?4, ?5)",
+            params![ts.to_rfc3339(), model, p, c, p + c],
+        )
+        .unwrap();
+    }
+
+    fn tps_at(db: &TokenDb, model: &str, ts: chrono::DateTime<Utc>, tps: f64) {
+        let conn = db.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO model_throughput
+                (timestamp, model, endpoint, prompt_tokens, completion_tokens, elapsed_ms, tokens_per_second)
+             VALUES (?1, ?2, '/v1/chat/completions', 1, 100, 1000, ?3)",
+            params![ts.to_rfc3339(), model, tps],
+        )
+        .unwrap();
+    }
+
+    fn outcome_at(db: &TokenDb, ts: chrono::DateTime<Utc>, status: i64, ms: i64) {
+        let conn = db.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO request_outcomes (timestamp, endpoint, status, latency_ms)
+             VALUES (?1, '/v1/chat/completions', ?2, ?3)",
+            params![ts.to_rfc3339(), status, ms],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn series_is_zero_filled_and_ordered() {
+        let (db, _g) = db();
+        let pts = db.metrics_series(3600, 600, None).unwrap();
+        assert!(pts.len() >= 6 && pts.len() <= 8, "got {}", pts.len());
+        assert!(pts.windows(2).all(|w| w[1].t - w[0].t == 600));
+        assert!(
+            pts.iter()
+                .all(|p| p.requests == 0 && p.tokens_per_sec.is_none())
+        );
+    }
+
+    #[test]
+    fn series_buckets_tokens_tps_and_errors() {
+        let (db, _g) = db();
+        let now = Utc::now();
+        let recent = now - Duration::seconds(5);
+        usage_at(&db, "a", recent, 10, 100);
+        usage_at(&db, "a", recent, 20, 200);
+        usage_at(&db, "b", recent, 1, 1);
+        tps_at(&db, "a", recent, 10.0);
+        tps_at(&db, "a", recent, 30.0);
+        outcome_at(&db, recent, 200, 100);
+        outcome_at(&db, recent, 502, 300);
+        // Older than the window: must not appear.
+        usage_at(&db, "a", now - Duration::hours(5), 999, 999);
+
+        let pts = db.metrics_series(3600, 600, Some("a")).unwrap();
+        let sum = |f: fn(&SeriesPoint) -> i64| pts.iter().map(f).sum::<i64>();
+        assert_eq!(sum(|p| p.requests), 2);
+        assert_eq!(sum(|p| p.prompt_tokens), 30);
+        assert_eq!(sum(|p| p.completion_tokens), 300);
+        assert_eq!(sum(|p| p.http_requests), 2);
+        assert_eq!(sum(|p| p.errors), 1);
+        let tps: Vec<f64> = pts.iter().filter_map(|p| p.tokens_per_sec).collect();
+        assert_eq!(tps.len(), 1);
+        assert!((tps[0] - 20.0).abs() < 1e-9);
+
+        // No model filter includes model "b" too.
+        let all = db.metrics_series(3600, 600, None).unwrap();
+        assert_eq!(all.iter().map(|p| p.requests).sum::<i64>(), 3);
+    }
+
+    #[test]
+    fn summary_rolls_up_models_errors_and_latency() {
+        let (db, _g) = db();
+        let now = Utc::now() - Duration::seconds(5);
+        usage_at(&db, "a", now, 10, 100);
+        usage_at(&db, "a", now, 10, 100);
+        usage_at(&db, "b", now, 5, 50);
+        // Skewed sample counts: the overall median is over samples, not models.
+        for (model, tps) in [("a", 40.0), ("a", 40.0), ("b", 10.0)] {
+            tps_at(&db, model, now, tps);
+        }
+        for (status, ms) in [(200, 100), (200, 200), (200, 300), (500, 400)] {
+            outcome_at(&db, now, status, ms);
+        }
+        let s = db.metrics_summary(3600).unwrap();
+        assert_eq!(s.requests, 3);
+        assert_eq!(s.completion_tokens, 250);
+        assert_eq!(s.http_requests, 4);
+        assert_eq!(s.errors, 1);
+        assert!((s.error_rate - 0.25).abs() < 1e-9);
+        assert_eq!(s.latency_ms_p50, Some(200.0));
+        assert_eq!(s.latency_ms_p95, Some(400.0));
+        assert_eq!(s.per_model[0].model, "a");
+        assert_eq!(s.per_model[0].tokens_per_sec, Some(40.0));
+        assert_eq!(s.per_model[1].tokens_per_sec, Some(10.0));
+        assert_eq!((s.tokens_per_sec, s.tps_samples), (Some(40.0), 3));
+    }
+
+    #[test]
+    fn record_outcome_round_trips() {
+        let (db, _g) = db();
+        db.record_outcome("/v1/chat/completions", 404, 12).unwrap();
+        let s = db.metrics_summary(3600).unwrap();
+        assert_eq!((s.http_requests, s.errors), (1, 1));
+    }
+
+    #[test]
+    fn percentile_nearest_rank() {
+        let mut v = vec![4.0, 1.0, 3.0, 2.0];
+        assert_eq!(percentile(&mut v, 50.0), Some(2.0));
+        assert_eq!(percentile(&mut v, 95.0), Some(4.0));
+        assert_eq!(percentile(&mut [], 50.0), None);
     }
 }

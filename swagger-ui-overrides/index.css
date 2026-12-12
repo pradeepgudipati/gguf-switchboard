@@ -31,6 +31,11 @@ form.download-url-wrapper {
   background: #3aa877;
 }
 
+/* Sits beside the conformance button, which already pushed both right. */
+.metrics-header-btn {
+  margin-left: 0;
+}
+
 /* Control bar: full-width second header row — status tiles on top,
    model dropdown below. */
 .model-selector-bar {

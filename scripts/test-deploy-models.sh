@@ -485,6 +485,31 @@ test "$stop_line" -lt "$build_line"
 test "$build_line" -lt "$install_line"
 test "$install_line" -lt "$enable_line"
 
+# Embedded Swagger UI files: clean the embedding crate only when they change,
+# and do it before the build.
+refresh_line="$(grep -n '^    refresh_swagger_embed "\$SOURCE_DIR"$' deploy.sh | cut -d: -f1)"
+test "$refresh_line" -lt "$build_line"
+(
+    cargo() { echo "$*" >>"$TMP/swagger-clean.log"; }
+    repo="$TMP/swagger-repo"
+    mkdir -p "$repo/swagger-ui-overrides"
+    echo one >"$repo/swagger-ui-overrides/a.js"
+    cleans() { wc -l <"$TMP/swagger-clean.log" | tr -d ' '; }
+    refresh_swagger_embed "$repo" >/dev/null
+    test "$(cat "$TMP/swagger-clean.log")" = "clean --release -p utoipa-swagger-ui"
+    refresh_swagger_embed "$repo" >/dev/null
+    test "$(cleans)" = 1 # unchanged
+    echo two >"$repo/swagger-ui-overrides/a.js"
+    refresh_swagger_embed "$repo" >/dev/null
+    test "$(cleans)" = 2 # edited
+    echo new >"$repo/swagger-ui-overrides/b.html"
+    refresh_swagger_embed "$repo" >/dev/null
+    test "$(cleans)" = 3 # added
+    rm "$repo/swagger-ui-overrides/b.html"
+    refresh_swagger_embed "$repo" >/dev/null
+    test "$(cleans)" = 4 # removed
+)
+
 # Stash hygiene: deploy must print the stashed file list, capture the stash
 # ref, and auto-pop after pull (no silent pile-up of deploy-auto-stash).
 grep -q 'git status --porcelain | sed' deploy.sh

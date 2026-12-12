@@ -76,8 +76,8 @@ Point your IDE or agent at `http://localhost:9090/v1`, set a model name from you
 | Concurrent models | Yes — custom "swap matrix" DSL / groups run multiple models at once | No — one model loaded at a time |
 | System memory-pressure eviction | No — unload is TTL-based only | Yes — monitors system RAM and unloads at critical threshold |
 | context-size reduction on OOM | No | Yes — auto-retries only on OOM-class failures at a lower `-c` |
-| Persistent usage tracking | Live dashboard metrics (not a queryable history API) | Yes — `/v1/usage` backed by SQLite, queryable per-model |
-| Web dashboard | Yes — playground, live token metrics, request/response inspection, live log streaming | No — Swagger UI only (API docs, not a monitoring dashboard) |
+| Persistent usage tracking | Live dashboard metrics (not a queryable history API) | Yes — `/v1/usage` and `/v1/metrics/{summary,series}` backed by SQLite, queryable per-model |
+| Web dashboard | Yes — playground, live token metrics, request/response inspection, live log streaming | Partial — persistent [metrics page](USAGE.md#metrics-page) (tokens, tokens/s, error rate and latency for up to 30 days, kept across restarts) plus Swagger UI; no playground, request inspection or log streaming |
 | API key / auth | Yes — `apiKeys` config restricts endpoint access | No — no auth on any endpoint |
 | Model aliasing | Yes — `aliases` map friendly names to real model ids | No |
 | Request filtering | Yes — `filters`/`stripParams`/`setParams` rewrite requests per model | No |
