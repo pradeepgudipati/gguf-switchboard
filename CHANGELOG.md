@@ -10,6 +10,7 @@ Release notes for each version live in [`releases/`](releases/) and on [GitHub R
 - **Fit planner on by default** — context is sized to free VRAM; a load that does not fit is reduced in three levels, and reductions are no longer written to `models.toml`. `[fit] enabled = false` turns it off. Chat profiles are no longer cached, and `ggs models pull` no longer pins `context_size`, `ngl` or split flags. Hosts with no detected GPU and no `vram_gb` keep their configured layout. `deploy.sh` removes an unannotated `vram_gb = 12`; comment the line to keep it as a deliberate cap.
 - **MTP** — GGUFs with a drafting head get `mtp = true` at registration (`mtp = false` disables).
 - **Visibility and errors** — per-model tokens/s, draft acceptance, context and VRAM on `/metrics`; context overflow returns `400` instead of `502`.
+- **KV-cache preflight** — new `[kv_preflight]` section checks each request against the loaded model's slot. The default `mode = "warn"` only logs and counts; `mode = "reject"` returns `400 context_length_exceeded` once the backend's tokenizer confirms the overflow.
 
 ## [v0.2.1](https://github.com/pradeepgudipati/gguf-switchboard/releases/tag/v0.2.1) — 2026-11-30
 

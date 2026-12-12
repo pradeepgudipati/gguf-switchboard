@@ -37,6 +37,11 @@ pub enum RuntimeError {
     #[error("Model busy: {0}")]
     ModelBusy(String),
 
+    /// The prompt (or prompt + requested output) cannot fit the resident
+    /// model's KV slot. Surfaced with the OpenAI `context_length_exceeded` code.
+    #[error("{0}")]
+    ContextLengthExceeded(String),
+
     #[error("Embedding queue timed out; retry later")]
     EmbeddingQueueTimeout { retry_after_secs: u64 },
 
@@ -120,6 +125,11 @@ impl IntoResponse for RuntimeError {
             RuntimeError::ModelBusy(_) => {
                 (StatusCode::CONFLICT, "invalid_request_error", "model_busy")
             }
+            RuntimeError::ContextLengthExceeded(_) => (
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "context_length_exceeded",
+            ),
             RuntimeError::EmbeddingQueueTimeout { .. } => (
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate_limit_error",

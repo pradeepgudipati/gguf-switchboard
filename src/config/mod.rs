@@ -91,6 +91,10 @@ pub struct Config {
     /// Embedding-specific VRAM budgeting and admission control.
     #[serde(default)]
     pub embedding_fit: EmbeddingFitConfig,
+    /// Per-request KV-cache preflight (`[kv_preflight]`): checks each request
+    /// against the resident model's slot capacity before it is forwarded.
+    #[serde(default)]
+    pub kv_preflight: crate::kv_preflight::KvPreflightConfig,
     /// How the scheduler swaps models. `unload_first` (default) stops the resident
     /// `llama-server` before starting the next one so the new model gets the whole GPU.
     /// `load_first` keeps the old model resident until the new one is healthy (instant

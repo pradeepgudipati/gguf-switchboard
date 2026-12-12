@@ -231,6 +231,9 @@ A **Model** dropdown and **models.json** download link appear in the top bar. Th
 | `gguf_switchboard_streaming_requests` | Gauge | — | Active streaming connections |
 | `gguf_switchboard_backend_healthy` | Gauge | — | Backend health status (0/1) |
 | `gguf_switchboard_memory_usage_percent` | Gauge | — | System RAM usage |
+| `gguf_switchboard_kv_slot_capacity_tokens` | Gauge | `model` | Tokens one request can hold in the loaded model's KV cache |
+| `gguf_switchboard_kv_inflight_tokens` | Gauge | `model` | Estimated tokens (prompt + `max_tokens`) of requests in flight |
+| `gguf_switchboard_kv_preflight_total` | Counter | `model`, `result=ok\|tight\|output_overflow\|prompt_overflow\|rejected\|unchecked` | [KV-cache preflight](../getting-started/configuration.md#kv-cache-preflight) outcomes |
 
 Histogram buckets for the load/switch family go from 250 ms to 10 min; the inference family from 50 ms to 10 min.
 

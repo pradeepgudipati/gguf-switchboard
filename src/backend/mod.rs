@@ -11,10 +11,22 @@ use futures::Stream;
 
 use crate::config::ModelConfig;
 use crate::errors::RuntimeError;
-use crate::types::chat::{ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse};
+use crate::types::chat::{
+    ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse, ChatMessage, Content,
+    ContentPart,
+};
 use crate::types::completions::{CompletionChunk, CompletionRequest, CompletionResponse};
 use crate::types::embeddings::{EmbeddingRequest, EmbeddingResponse};
 use crate::types::rerank::{RerankRequest, RerankResponse};
+
+/// A prompt whose tokens should be counted by [`Backend::count_prompt_tokens`].
+#[derive(Debug, Clone, Copy)]
+pub enum TokenCountInput<'a> {
+    /// Chat messages and tools, counted after the model's chat template is applied.
+    Chat(&'a ChatCompletionRequest),
+    /// A raw text prompt (`/v1/completions`).
+    Text(&'a str),
+}
 
 /// Trait implemented by every inference backend (llama.cpp, vLLM, etc.).
 #[async_trait]
@@ -78,6 +90,12 @@ pub trait Backend: Send + Sync {
     async fn server_version(&self) -> Option<String> {
         None
     }
+    /// Count the prompt's tokens as the engine would when serving it, without
+    /// running inference. Image parts are left out, so for multimodal requests the
+    /// result is a lower bound. `None` when the backend cannot tell.
+    async fn count_prompt_tokens(&self, _input: TokenCountInput<'_>) -> Option<u32> {
+        None
+    }
     /// Best-effort raw passthrough to a backend-native diagnostic endpoint
     /// (e.g. llama-server's `/props`). Not part of the OpenAI-compatible
     /// surface; used by the conformance console. Backends that don't expose
@@ -98,6 +116,18 @@ pub trait Backend: Send + Sync {
             "raw_post not supported by this backend for {path}"
         )))
     }
+}
+
+/// Messages with image parts removed, for token counting: the engines' tokenize
+/// endpoints do not report image tokens, and the payloads can be megabytes.
+fn messages_without_images(request: &ChatCompletionRequest) -> Vec<ChatMessage> {
+    let mut messages = request.messages.clone();
+    for message in &mut messages {
+        if let Some(Content::Parts(parts)) = &mut message.content {
+            parts.retain(|part| !matches!(part, ContentPart::ImageUrl { .. }));
+        }
+    }
+    messages
 }
 
 /// Create a concrete backend for the given model id and config.
