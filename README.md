@@ -227,6 +227,8 @@ Swagger UI: **http://localhost:9090/swagger-ui/** — try-it-out API explorer wi
 
 Conformance console: **http://localhost:9090/swagger-ui/conformance.html** — diagnose tool-calling and chat-template behavior of a local or external OpenAI-compatible model; runs are saved to `conformance.db`.
 
+Metrics page: **http://localhost:9090/swagger-ui/metrics.html** — tokens, tokens/s, error rate and latency over the last 1 hour to 30 days, with a per-model breakdown. History is stored in SQLite and survives restarts; no Prometheus or Grafana needed. See [Usage — Metrics page](docs/USAGE.md#metrics-page).
+
 Configuration: two runtime files under **`/opt/gguf-switchboard/`** — **`config.toml`** (bind, idle timeout, `vram_gb`, `[fit]` section) and **`models.toml`** (aliases → GGUF/Safetensors paths). Full reference: [docs/getting-started/configuration.md](docs/getting-started/configuration.md).
 
 ```bash

@@ -196,6 +196,33 @@ RUST_LOG=debug         # Verbose
 RUST_LOG=gguf_switchboard=debug,tower_http=info  # Per-crate
 ```
 
+### Metrics Page
+
+Open **http://localhost:9090/swagger-ui/metrics.html** (or **Metrics** in the Swagger UI header) for charts of tokens, tokens/s and error rate over 1 hour, 24 hours, 7 days or 30 days. Filter by model with the dropdown or by clicking a row in the **By model** table. The page refreshes every 10 seconds unless you turn that off.
+
+The same data is available as JSON:
+
+| Endpoint | Parameters | Returns |
+|----------|------------|---------|
+| `GET /v1/metrics/summary` | `since` | Totals, median tokens/s, error rate, p50/p95 latency, and a per-model breakdown |
+| `GET /v1/metrics/series` | `since`, `bucket`, `model` | Time buckets, oldest first; empty buckets are included |
+
+- `since` — look-back window such as `1h`, `24h` (default) or `7d`; at most `90d`.
+- `bucket` — bucket size such as `5m` or `1h`. When omitted, it is chosen to give about 96 points or fewer. Out-of-range sizes are adjusted; `bucket_secs` in the response is the size used.
+- `model` — limits tokens and tokens/s to one model.
+
+```bash
+curl 'http://localhost:9090/v1/metrics/summary?since=24h'
+curl 'http://localhost:9090/v1/metrics/series?since=7d&bucket=1h&model=YOUR_ALIAS'
+```
+
+How to read the numbers:
+
+- **Error rate and latency cover all models**, even with a model filter. They count every `POST` to an inference endpoint; a status of 400 or above is an error.
+- **Latency for streaming (SSE) responses is the time until response headers**, not the full stream.
+- `requests` counts requests with recorded token usage; `http_requests` counts all inference requests, including failed ones.
+- HTTP outcomes are kept for 30 days and tokens/s samples for 90 days. In a longer window, error rate and latency cover only the last 30 days.
+
 ### Prometheus Metrics
 
 See [OpenAI API — Prometheus Metrics](api/openai-api.md#prometheus-metrics) for the full metrics reference.

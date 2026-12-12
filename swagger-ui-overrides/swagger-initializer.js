@@ -581,6 +581,25 @@ window.onload = function() {
     wrapper.appendChild(link);
   }
 
+  // Metrics page link, next to the Conformance Console button.
+  function injectMetricsHeaderBtn(wrapper) {
+    if (document.getElementById('metrics-page-link')) return;
+    const link = document.createElement('a');
+    link.id = 'metrics-page-link';
+    link.href = './metrics.html';
+    link.target = '_blank';
+    link.rel = 'noopener';
+    link.className = 'conformance-header-btn metrics-header-btn';
+    link.textContent = 'Metrics \u2192';
+    link.title = 'Open token, speed and error charts in a new tab';
+    wrapper.appendChild(link);
+  }
+
+  function injectHeaderLinks(wrapper) {
+    injectConformanceHeaderBtn(wrapper);
+    injectMetricsHeaderBtn(wrapper);
+  }
+
   // Currently-loaded / serving / processing indicator plus host/GPU tiles.
   // Lives in the status row (top row of the control bar, above the model
   // dropdown). The bar gets torn down and rebuilt on "Refresh models", so
@@ -651,7 +670,7 @@ window.onload = function() {
     applyBranding(wrapper);
 
     removeDownloadUrlForm();
-    injectConformanceHeaderBtn(wrapper);
+    injectHeaderLinks(wrapper);
 
     const bar = document.createElement('div');
     bar.className = 'model-selector-bar';
@@ -767,7 +786,7 @@ window.onload = function() {
       wrapper.dataset.ggsTopbarObserved = '1';
       new MutationObserver(function() {
         removeDownloadUrlForm();
-        injectConformanceHeaderBtn(wrapper);
+        injectHeaderLinks(wrapper);
       }).observe(wrapper, { childList: true });
     }
 
@@ -802,7 +821,7 @@ window.onload = function() {
         if (wrapper) {
           applyBranding(wrapper);
           removeDownloadUrlForm();
-          injectConformanceHeaderBtn(wrapper);
+          injectHeaderLinks(wrapper);
         }
       });
   }

@@ -83,6 +83,8 @@ One registry alias may contain both sources. An explicit `backend` pin wins. Oth
 | `/v1/audio/speech` | POST | Text-to-speech (proxied to backend) |
 | `/v1/usage` | GET | Token usage history (SQLite) |
 | `/v1/usage/recent` | GET | Recent usage summary |
+| `/v1/metrics/summary` | GET | Token, speed, error and latency rollup (SQLite) |
+| `/v1/metrics/series` | GET | The same metrics as a time series |
 | `/api-docs/openapi.json` | GET | OpenAPI spec (live model dropdown injection) |
 | `/swagger-ui/` | GET | Swagger UI with model picker |
 

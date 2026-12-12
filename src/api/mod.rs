@@ -11,6 +11,7 @@ pub mod rerank;
 pub mod responses;
 pub mod systemone;
 pub mod usage;
+pub mod usage_metrics;
 
 use std::sync::Arc;
 
@@ -56,6 +57,8 @@ use crate::state::AppState;
         audio::speech,
         usage::usage,
         usage::recent_usage,
+        usage_metrics::summary,
+        usage_metrics::series,
         conformance::inspect,
         conformance::resolve_template,
         conformance::run_battery,
@@ -76,6 +79,10 @@ use crate::state::AppState;
         models::RefreshModelsResponse,
         models::ThroughputResponse,
         crate::db::ThroughputTrendPoint,
+        crate::db::SeriesPoint,
+        crate::db::MetricsSummary,
+        crate::db::ModelMetricsSummary,
+        usage_metrics::SeriesResponse,
         crate::types::Usage,
         crate::types::FunctionCall,
         crate::types::ToolCall,
@@ -258,6 +265,14 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/v1/usage", axum::routing::get(usage::usage))
         .route("/v1/usage/recent", axum::routing::get(usage::recent_usage))
         .route(
+            "/v1/metrics/summary",
+            axum::routing::get(usage_metrics::summary),
+        )
+        .route(
+            "/v1/metrics/series",
+            axum::routing::get(usage_metrics::series),
+        )
+        .route(
             "/v1/conformance/inspect",
             axum::routing::post(conformance::inspect),
         )
@@ -284,6 +299,10 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/health", axum::routing::get(health::health))
         .route("/status", axum::routing::get(health::status))
         .route("/metrics", axum::routing::get(metrics::metrics))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            usage_metrics::record_outcome,
+        ))
         .layer(middleware::from_fn(no_cache_swagger_assets))
         .layer(cors)
         .layer(middleware::from_fn(crate::logging::request_logger))

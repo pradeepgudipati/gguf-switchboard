@@ -1,0 +1,229 @@
+/* Additions for metrics.html. Base styles come from conformance.css. */
+:root {
+  color-scheme: light;
+  --series-prompt: #257de0;
+  --series-completion: #f47230;
+  --series-speed: #6a4ce2;
+  --series-error: #dc3c3d;
+  --grid: #e6ebe8;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+.metrics-controls {
+  flex-wrap: wrap;
+}
+
+.metrics-controls select {
+  flex: 0 1 320px;
+}
+
+.field-row label.auto-refresh {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 400;
+}
+
+.metrics-controls .status {
+  margin-left: auto;
+}
+
+.metrics-empty {
+  padding: 48px 16px;
+  text-align: center;
+  color: var(--text-muted);
+}
+
+.metrics-empty strong {
+  color: var(--text);
+  font-size: 16px;
+}
+
+.metric-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 12px;
+  margin-top: 4px;
+}
+
+.metric-card {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px 14px;
+  min-width: 0;
+}
+
+.metric-label,
+.metric-note {
+  color: var(--text-muted);
+  font-size: 12.5px;
+}
+
+.metric-value {
+  font-size: 26px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.metrics-scope {
+  color: var(--text-muted);
+  font-size: 13px;
+  margin: 12px 0 20px;
+  max-width: 90ch;
+}
+
+.chart {
+  margin: 0 0 24px;
+}
+
+.chart figcaption {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px 16px;
+  margin-bottom: 6px;
+}
+
+.chart-title {
+  font-weight: 600;
+}
+
+.chart-legend {
+  display: inline-flex;
+  gap: 14px;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.swatch {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  margin-right: 6px;
+}
+
+.swatch-prompt { background: var(--series-prompt); }
+.swatch-completion { background: var(--series-completion); }
+.swatch-speed { background: var(--series-speed); }
+.swatch-error { background: var(--series-error); }
+
+.chart-plot {
+  position: relative;
+  min-height: 190px;
+}
+
+.chart-plot svg {
+  display: block;
+  width: 100%;
+  border-radius: 4px;
+}
+
+.chart-plot svg:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.chart-plot .grid { stroke: var(--grid); }
+.chart-plot .tick { fill: var(--text-muted); font: 11px var(--sans); font-variant-numeric: tabular-nums; }
+.chart-plot .cursor { stroke: var(--text-muted); visibility: hidden; }
+.chart-plot .prompt { fill: var(--series-prompt); }
+.chart-plot .completion { fill: var(--series-completion); }
+.chart-plot .error { fill: var(--series-error); }
+.chart-plot .speed-line {
+  fill: none;
+  stroke: var(--series-speed);
+  stroke-width: 2;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+.chart-plot .speed-dot {
+  fill: var(--series-speed);
+  stroke: var(--panel-bg);
+  stroke-width: 2;
+}
+
+.chart-none {
+  display: grid;
+  place-items: center;
+  height: 190px;
+  color: var(--text-muted);
+  background: var(--bg);
+  border-radius: 4px;
+}
+
+.chart-tip {
+  position: absolute;
+  top: 4px;
+  z-index: 1;
+  pointer-events: none;
+  background: var(--panel-bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  box-shadow: 0 4px 14px rgba(9, 21, 45, 0.12);
+  padding: 8px 10px;
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+
+.chart-tip-time {
+  color: var(--text-muted);
+}
+
+.metrics-heading {
+  font-size: 16px;
+  margin: 24px 0 0;
+}
+
+.metrics-heading + .case-reason {
+  margin: 2px 0 6px;
+}
+
+.table-scroll {
+  overflow-x: auto;
+}
+
+.raw-toggle .table-scroll {
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+table.metrics-table th.num,
+table.metrics-table td.num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.model-row {
+  cursor: pointer;
+}
+
+.model-row:hover {
+  background: var(--neutral-bg);
+}
+
+.model-row.selected {
+  background: #e8f1fc;
+}
+
+.model-pick {
+  appearance: none;
+  border: 0;
+  padding: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.model-pick:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}

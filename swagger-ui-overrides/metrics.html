@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Metrics — GGUF Switchboard</title>
+  <link rel="icon" href="./gguf-switchboard-mark.svg" type="image/svg+xml" />
+  <!-- Shared topbar, tabs, panel and table styles; metrics.css only adds to them. -->
+  <link rel="stylesheet" href="./conformance.css" />
+  <link rel="stylesheet" href="./metrics.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <img class="brand-logo" src="./gguf-switchboard-logo-on-dark.svg" alt="GGUF Switchboard" />
+        <span class="brand-title">Metrics</span>
+        <span class="brand-subtitle">tokens, speed and errors over time</span>
+      </div>
+      <a class="back-link" href="./index.html">&larr; Back to GGUF-Switchboard Dashboard</a>
+    </div>
+  </header>
+
+  <nav class="tabs" id="ranges" aria-label="Time range">
+    <button class="tab-btn" data-range="1h" aria-pressed="false">1 hour</button>
+    <button class="tab-btn active" data-range="24h" aria-pressed="true">24 hours</button>
+    <button class="tab-btn" data-range="7d" aria-pressed="false">7 days</button>
+    <button class="tab-btn" data-range="30d" aria-pressed="false">30 days</button>
+  </nav>
+
+  <main id="app">
+    <section class="tab-panel active">
+      <div class="field-row metrics-controls">
+        <label for="metrics-model">Model</label>
+        <select id="metrics-model">
+          <option value="">All models</option>
+        </select>
+        <label class="auto-refresh">
+          <input id="metrics-auto" type="checkbox" checked />
+          Refresh every 10 s
+        </label>
+        <span id="metrics-status" class="status" role="status"></span>
+      </div>
+
+      <div id="metrics-error" class="banner banner-error" role="alert" hidden></div>
+
+      <div id="metrics-empty" class="metrics-empty" hidden>
+        <strong>No requests in this window</strong>
+        <p>Send a request to any inference endpoint, or pick a longer range.</p>
+      </div>
+
+      <div id="metrics-content" hidden>
+        <div class="metric-cards">
+          <div class="metric-card">
+            <span class="metric-label">Requests</span>
+            <span class="metric-value" id="card-requests"></span>
+            <span class="metric-note" id="card-requests-note"></span>
+          </div>
+          <div class="metric-card">
+            <span class="metric-label">Error rate</span>
+            <span class="metric-value" id="card-errors"></span>
+            <span class="metric-note" id="card-errors-note"></span>
+          </div>
+          <div class="metric-card">
+            <span class="metric-label">Completion tokens</span>
+            <span class="metric-value" id="card-tokens"></span>
+            <span class="metric-note" id="card-tokens-note"></span>
+          </div>
+          <div class="metric-card">
+            <span class="metric-label">Median tok/s</span>
+            <span class="metric-value" id="card-tps"></span>
+            <span class="metric-note" id="card-tps-note"></span>
+          </div>
+          <div class="metric-card">
+            <span class="metric-label">p95 latency</span>
+            <span class="metric-value" id="card-latency"></span>
+            <span class="metric-note">all models</span>
+          </div>
+        </div>
+
+        <p class="metrics-scope">
+          Error rate and latency cover all models, even when a model is selected. For streaming
+          (SSE) responses, latency is the time until response headers, not the full stream.
+        </p>
+
+        <figure class="chart">
+          <figcaption>
+            <span class="chart-title">Tokens per <span class="bucket-label"></span></span>
+            <span class="chart-legend">
+              <span><i class="swatch swatch-prompt"></i>Prompt</span>
+              <span><i class="swatch swatch-completion"></i>Completion</span>
+            </span>
+          </figcaption>
+          <div class="chart-plot" id="chart-tokens"></div>
+        </figure>
+
+        <figure class="chart">
+          <figcaption>
+            <span class="chart-title">Median tokens per second, every <span class="bucket-label"></span></span>
+          </figcaption>
+          <div class="chart-plot" id="chart-tps"></div>
+        </figure>
+
+        <figure class="chart">
+          <figcaption>
+            <span class="chart-title">Error rate per <span class="bucket-label"></span>, all models</span>
+          </figcaption>
+          <div class="chart-plot" id="chart-errors"></div>
+        </figure>
+
+        <details class="raw-toggle">
+          <summary>Show chart data as a table</summary>
+          <div class="table-scroll">
+            <table class="battery-table metrics-table">
+              <thead>
+                <tr>
+                  <th>Start</th>
+                  <th class="num">Prompt</th>
+                  <th class="num">Completion</th>
+                  <th class="num">Tok/s</th>
+                  <th class="num">HTTP requests</th>
+                  <th class="num">Errors</th>
+                </tr>
+              </thead>
+              <tbody id="series-rows"></tbody>
+            </table>
+          </div>
+        </details>
+
+        <h2 class="metrics-heading">By model</h2>
+        <p class="case-reason">Select a model to filter the page; select it again to clear the filter.</p>
+        <div class="table-scroll">
+          <table class="battery-table metrics-table">
+            <thead>
+              <tr>
+                <th>Model</th>
+                <th class="num">Requests</th>
+                <th class="num">Prompt tokens</th>
+                <th class="num">Completion tokens</th>
+                <th class="num">Median tok/s</th>
+              </tr>
+            </thead>
+            <tbody id="model-rows"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="./metrics.js"></script>
+</body>
+</html>
