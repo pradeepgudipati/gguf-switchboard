@@ -28,6 +28,7 @@ pub struct AppState {
     pub refresh_lock: AsyncMutex<()>,
     pub started_at: Instant,
     pub embedding_admission: EmbeddingAdmission,
+    pub kv_preflight: crate::kv_preflight::KvPreflightConfig,
 }
 
 impl AppState {
@@ -49,6 +50,7 @@ impl AppState {
             token_db,
             conformance_history,
             started_at: Instant::now(),
+            kv_preflight: config.kv_preflight.clone(),
             embedding_admission: EmbeddingAdmission::new(std::time::Duration::from_secs(
                 config.embedding_fit.queue_timeout_secs,
             )),

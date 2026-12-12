@@ -71,14 +71,23 @@ pub async fn messages(
     require_kind(&model_id, &cfg, CHAT_KINDS, "/v1/messages")?;
 
     let backend = state.scheduler.ensure_loaded(&model_id).await?;
-    let request_guard = state.scheduler.track_request(&model_id);
-    // Inference timer starts once the model is resident; load/switch time is
-    // reported separately via gguf_switchboard_request_model_wait_seconds.
-    let inference_timer = InferenceTimer::start();
-
+    let mut request_guard = state.scheduler.track_request(&model_id);
     // Convert Anthropic request → OpenAI request
     let mut openai_req = to_openai_request(&request);
     openai_req.stream = Some(stream);
+    let loaded_cfg = state.scheduler.model_config(&model_id).unwrap_or(cfg);
+    crate::kv_preflight::admit(
+        &state.kv_preflight,
+        &model_id,
+        &loaded_cfg,
+        &backend,
+        &crate::kv_preflight::PromptInput::from_chat(&openai_req),
+        &mut request_guard,
+    )
+    .await?;
+    // Inference timer starts once the model is resident; load/switch time is
+    // reported separately via gguf_switchboard_request_model_wait_seconds.
+    let inference_timer = InferenceTimer::start();
 
     if stream {
         STREAMING_REQUESTS.inc();

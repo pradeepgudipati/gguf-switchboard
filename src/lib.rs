@@ -12,6 +12,7 @@ pub mod fit_profile;
 pub mod gguf_integrity;
 pub mod gpu;
 pub mod kind_guard;
+pub mod kv_preflight;
 pub mod load_failure;
 pub mod logging;
 pub mod memory;

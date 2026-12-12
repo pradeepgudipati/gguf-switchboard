@@ -84,6 +84,21 @@ vram_reserve_percent = 15
 vram_reserve_min_mb = 1536
 queue_timeout_secs = 30
 
+# ─── KV-cache preflight ──────────────────────────────────────────────────────
+# Checks each chat/completions/responses/messages request against the context one
+# slot of the loaded model can hold, before forwarding it.
+[kv_preflight]
+# "off", "warn" (log and count only, default), or "reject" (HTTP 400
+# context_length_exceeded when the backend's tokenizer confirms the overflow).
+mode = "warn"
+# Share of the slot (0-1) at which a request is counted as "tight".
+tight_ratio = 0.9
+# Ask the backend for the real token count when the cheap estimate does not fit.
+# With false, "reject" never rejects.
+exact_count = true
+# In "reject" mode, also refuse when prompt + max_tokens exceeds the slot.
+strict_max_tokens = false
+
 # ─── Logging ─────────────────────────────────────────────────────────────────
 # JSON logs go to stdout AND daily-rotated files:
 #   <log_dir>/gguf-switchboard.log.YYYY-MM-DD

@@ -21,8 +21,8 @@ use crate::types::completions::{CompletionChunk, CompletionRequest, CompletionRe
 use crate::types::embeddings::{EmbeddingRequest, EmbeddingResponse};
 use crate::types::rerank::{RerankRequest, RerankResponse};
 
-use super::Backend;
 use super::llama_cpp::SseLineParser;
+use super::{Backend, TokenCountInput};
 
 /// vLLM backend: spawns `<vllm_command> run [--project <dir>] vllm serve ...`
 /// as a child process and proxies OpenAI-compatible requests to it. vLLM's
@@ -364,5 +364,41 @@ impl Backend for VllmBackend {
 
     async fn server_version(&self) -> Option<String> {
         self.server_version.lock().await.clone()
+    }
+
+    /// vLLM's `/tokenize` (served at the root, not under `/v1`) takes either chat
+    /// messages, applying the chat template itself, or a plain prompt.
+    async fn count_prompt_tokens(&self, input: TokenCountInput<'_>) -> Option<u32> {
+        let body = match input {
+            TokenCountInput::Text(text) => serde_json::json!({ "prompt": text }),
+            TokenCountInput::Chat(request) => {
+                let mut body = serde_json::json!({
+                    "messages": super::messages_without_images(request),
+                });
+                if let Some(tools) = &request.tools {
+                    body["tools"] = serde_json::to_value(tools).ok()?;
+                }
+                if let Some(kwargs) = &request.chat_template_kwargs {
+                    body["chat_template_kwargs"] = kwargs.clone();
+                }
+                body
+            }
+        };
+        let root = self
+            .config
+            .backend_url
+            .trim_end_matches('/')
+            .trim_end_matches("/v1");
+        let response = self
+            .client
+            .post(format!("{root}/tokenize"))
+            .json(&body)
+            .send()
+            .await
+            .ok()?
+            .error_for_status()
+            .ok()?;
+        let response: serde_json::Value = response.json().await.ok()?;
+        u32::try_from(response.get("count")?.as_u64()?).ok()
     }
 }

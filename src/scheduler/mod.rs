@@ -91,6 +91,16 @@ impl WatcherHandles {
 pub struct RequestGuard {
     scheduler: Arc<SchedulerInner>,
     model_id: String,
+    /// Values kept alive for the request's lifetime (e.g. the KV reservation).
+    attachments: Vec<Box<dyn Send>>,
+}
+
+impl RequestGuard {
+    /// Tie `value` to this request: it is dropped with the guard, which the
+    /// streaming handlers move into the response stream.
+    pub fn attach(&mut self, value: Box<dyn Send>) {
+        self.attachments.push(value);
+    }
 }
 
 unsafe impl Send for RequestGuard {}
@@ -204,6 +214,7 @@ impl Scheduler {
         RequestGuard {
             scheduler: Arc::clone(&self.inner),
             model_id: model_id.to_string(),
+            attachments: Vec::new(),
         }
     }
 

@@ -669,3 +669,28 @@ queue_timeout_secs = 30
 Context is what scales with headroom; batch and micro-batch only ever scale *up*, for the reason given above. The OOM fallback ladder follows the same rule — it steps context, KV cache type, and `-ngl` down, and leaves the batch sizes alone.
 
 Requests beyond the active model's concurrency enter a bounded in-process queue. When `queue_timeout_secs` expires, the API returns `429` with `Retry-After` instead of forwarding more simultaneous work to `llama-server`. The active runtime profile reports `batch_size`, `ubatch_size`, and `embedding_concurrency`; Prometheus exports queue depth, queue wait, and rejected-request metrics.
+
+### KV-cache preflight
+
+Before forwarding a request, the router checks that it fits the context one slot of the loaded model can hold. It covers `/v1/chat/completions`, `/v1/completions`, `/v1/responses` and `/v1/messages`.
+
+```toml
+[kv_preflight]
+mode = "warn"
+tight_ratio = 0.9
+exact_count = true
+strict_max_tokens = false
+```
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `mode` | `"warn"` | `"off"` disables the check and its metrics. `"warn"` logs and counts, and never blocks. `"reject"` also returns `400` with code `context_length_exceeded` when the prompt is confirmed not to fit. |
+| `tight_ratio` | `0.9` | Share of the slot (0–1) at which a request that fits is counted as `tight`. |
+| `exact_count` | `true` | Ask the backend for the real token count when the cheap estimate does not fit. With `false`, `"reject"` never rejects. |
+| `strict_max_tokens` | `false` | In `"reject"` mode, also refuse when prompt plus `max_tokens` exceeds the slot. Off by default because generation usually ends before `max_tokens`. |
+
+**Slot size.** For llama.cpp it is the context the model was actually loaded with, divided by `-np` unless `--kv-unified` is set. For vLLM it is `--max-model-len`. When neither is known, the request is forwarded and counted as `unchecked`.
+
+**Token count.** A byte-based estimate that leans high is tried first, so requests that clearly fit cost no extra call. Otherwise the backend counts the prompt with its chat template applied: `/apply-template` and `/tokenize` on `llama-server`, `/tokenize` on vLLM. If that fails or takes longer than 5 seconds, the request is forwarded. Images are assumed to cost 1024 tokens each for warnings and metrics, but that assumption never causes a rejection.
+
+The outcomes are exported as [Prometheus metrics](../api/openai-api.md#prometheus-metrics) named `gguf_switchboard_kv_*`.

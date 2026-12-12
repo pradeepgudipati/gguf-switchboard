@@ -395,6 +395,43 @@ pub static MODEL_VRAM_USED_MB: LazyLock<prometheus::GaugeVec> = LazyLock::new(||
     .expect("failed to create MODEL_VRAM_USED_MB")
 });
 
+/// Per-slot KV capacity (tokens) of the resident model, as seen by the preflight guard.
+pub static KV_SLOT_CAPACITY_TOKENS: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+    IntGaugeVec::new(
+        Opts::new(
+            "gguf_switchboard_kv_slot_capacity_tokens",
+            "Per-slot KV cache capacity in tokens for the loaded model",
+        ),
+        &["model"],
+    )
+    .expect("failed to create KV_SLOT_CAPACITY_TOKENS")
+});
+
+/// Estimated tokens (prompt + requested output) of requests currently in flight.
+/// Divide by `gguf_switchboard_kv_slot_capacity_tokens` for slot occupancy.
+pub static KV_INFLIGHT_TOKENS: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+    IntGaugeVec::new(
+        Opts::new(
+            "gguf_switchboard_kv_inflight_tokens",
+            "Estimated KV tokens held by in-flight requests",
+        ),
+        &["model"],
+    )
+    .expect("failed to create KV_INFLIGHT_TOKENS")
+});
+
+/// Preflight outcomes: ok, tight, output_overflow, prompt_overflow, rejected, unchecked.
+pub static KV_PREFLIGHT_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "gguf_switchboard_kv_preflight_total",
+            "KV cache preflight outcomes per model",
+        ),
+        &["model", "result"],
+    )
+    .expect("failed to create KV_PREFLIGHT_TOTAL")
+});
+
 /// Record a speed or acceptance value read from the backend log.
 pub fn record_timing(model: &str, timing: crate::backend::timings::LogTiming) {
     use crate::backend::timings::LogTiming;
@@ -417,6 +454,12 @@ pub fn register_all() {
 
 fn register_all_inner() {
     let r = &*REGISTRY;
+    r.register(Box::new(KV_SLOT_CAPACITY_TOKENS.clone()))
+        .expect("register KV_SLOT_CAPACITY_TOKENS");
+    r.register(Box::new(KV_INFLIGHT_TOKENS.clone()))
+        .expect("register KV_INFLIGHT_TOKENS");
+    r.register(Box::new(KV_PREFLIGHT_TOTAL.clone()))
+        .expect("register KV_PREFLIGHT_TOTAL");
     r.register(Box::new(MODEL_TOKENS_PER_SECOND.clone()))
         .expect("register MODEL_TOKENS_PER_SECOND");
     r.register(Box::new(MODEL_DRAFT_ACCEPTANCE.clone()))

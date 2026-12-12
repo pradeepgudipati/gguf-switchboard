@@ -65,7 +65,17 @@ pub async fn completions(
     require_kind(&request.model, &cfg, CHAT_KINDS, "/v1/completions")?;
     let backend = state.scheduler.ensure_loaded(&request.model).await?;
     let model_id = request.model.clone();
-    let request_guard = state.scheduler.track_request(&model_id);
+    let mut request_guard = state.scheduler.track_request(&model_id);
+    let loaded_cfg = state.scheduler.model_config(&model_id).unwrap_or(cfg);
+    crate::kv_preflight::admit(
+        &state.kv_preflight,
+        &model_id,
+        &loaded_cfg,
+        &backend,
+        &crate::kv_preflight::PromptInput::from_completion(&request),
+        &mut request_guard,
+    )
+    .await?;
     // Inference timer starts once the model is resident; load/switch time is
     // reported separately via gguf_switchboard_request_model_wait_seconds.
     let inference_timer = InferenceTimer::start();

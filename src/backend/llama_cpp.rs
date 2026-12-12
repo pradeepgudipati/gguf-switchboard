@@ -24,7 +24,7 @@ use crate::types::completions::{CompletionChunk, CompletionRequest, CompletionRe
 use crate::types::embeddings::{EmbeddingRequest, EmbeddingResponse};
 use crate::types::rerank::{RerankRequest, RerankResponse};
 
-use super::Backend;
+use super::{Backend, TokenCountInput};
 
 /// Map a non-success backend reply. A prompt that does not fit the context is
 /// the client's error, not a bad gateway.
@@ -422,6 +422,28 @@ impl Backend for LlamaCppBackend {
 
     async fn server_version(&self) -> Option<String> {
         self.server_version.lock().await.clone()
+    }
+
+    /// Renders the chat template with `/apply-template`, then counts with
+    /// `/tokenize` using the flags llama-server applies to inference prompts.
+    async fn count_prompt_tokens(&self, input: TokenCountInput<'_>) -> Option<u32> {
+        let prompt = match input {
+            TokenCountInput::Text(text) => text.to_string(),
+            TokenCountInput::Chat(request) => {
+                let mut body = serde_json::to_value(request).ok()?;
+                body["messages"] =
+                    serde_json::to_value(super::messages_without_images(request)).ok()?;
+                let rendered = self.raw_post("/apply-template", body).await.ok()?;
+                rendered.get("prompt")?.as_str()?.to_string()
+            }
+        };
+        let body = serde_json::json!({
+            "content": prompt,
+            "add_special": true,
+            "parse_special": true,
+        });
+        let response = self.raw_post("/tokenize", body).await.ok()?;
+        u32::try_from(response.get("tokens")?.as_array()?.len()).ok()
     }
 
     /// Passthrough for llama-server's own diagnostic endpoints (e.g.
