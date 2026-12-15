@@ -7,7 +7,7 @@ version = "0.1.0"
 # Floor is 3.11: vLLM >= 0.32 needs Python >= 3.11.
 requires-python = ">=3.11,<3.13"
 dependencies = [
-  "vllm>=0.34,<0.35",
+  "vllm>=0.35.0,<0.36",
 ]
 
 [tool.uv]
