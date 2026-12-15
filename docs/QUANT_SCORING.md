@@ -23,6 +23,14 @@ degrades smoothly either side of that line instead of a hard cutoff:
 
 The score shown for a repository is the **best** achievable across every
 quant it offers — i.e. "how well does your best option fit," not an average.
+The capacity is the same combined RAM + NVIDIA VRAM total, with VRAM summed
+across all detected GPUs (or the configured `vram_gb` cap).
+
+The separate **MODE** column shows where the fastest fitting quant would be
+placed, using per-GPU usable VRAM budgets (90% of each card's free memory):
+`GPU` (fits entirely across GPU VRAM), `GPU+CPU` (spills part of the model to
+RAM), or `CPU` (no GPU detected). This keeps the combined FIT score stable
+while making GPU-resident vs RAM-spill explicit.
 
 ## SPEED (tokens/sec estimate)
 
@@ -36,15 +44,36 @@ tokens/sec ≈ (effective_bandwidth_GB/s ÷ model_size_GB) × efficiency_factor
 This is the same approach used by [llmfit](https://github.com/AlexsJones/llmfit)
 (`bandwidth_GB_s / model_size_GB × efficiency_factor`, default efficiency 0.55).
 
-Three modes, chosen by whether the quant fits in free VRAM:
+Three modes, chosen by whether the quant fits in usable free VRAM across all
+GPUs:
 
-- **GPU** (fits in ≤90% of free VRAM, 10% reserved for KV-cache/context):
-  `bandwidth = <your GPU's memory bandwidth>`, `efficiency = 0.55`.
-- **GPU+CPU** (exceeds free VRAM): bandwidth and efficiency are linearly
-  blended between the GPU and RAM figures by the fraction of the model that
-  overflows VRAM.
+- **GPU** (fits in ≤90% of each card's free VRAM, 10% reserved per card for
+  KV-cache/context): `bandwidth = effective multi-GPU bandwidth`,
+  `efficiency = 0.55`.
+- **GPU+CPU** (exceeds total usable GPU VRAM): bandwidth and efficiency are
+  linearly blended between the effective GPU and RAM figures by the fraction
+  of the model that overflows VRAM.
 - **CPU** (no GPU detected): `bandwidth = RAM bandwidth`, `efficiency = 0.35`
   (lower — CPU generation is compute-bound as well as bandwidth-bound).
+
+### Multi-GPU SPEED model
+
+Each detected GPU gets its own usable budget (90% of its free memory; cards
+with zero usable budget are ignored). The model is assigned across those
+budgets proportionally:
+
+- **Layer split** (llama.cpp default): sequential layers use a weighted
+  harmonic bandwidth `1 / Σ(weight_i / bandwidth_i)`. Equal GPUs therefore
+  estimate at **single-card bandwidth**, not N×; heterogeneous GPUs are
+  dragged down by the slower card's share.
+- **Row/tensor split** (`fit.split_mode = "row"` in config): parallel
+  aggregate bandwidth bottlenecked by the slowest shard, multiplied by a
+  conservative 0.8 efficiency factor. This is an extrapolated estimate;
+  NVLink/PCIe topology and sync overhead are not modeled.
+
+Multi-GPU estimates are always marked extrapolated (`Confidence::Extrapolated`),
+and `RUST_LOG=debug` logs the GPU count, split model, per-card bandwidths and
+effective bandwidth.
 
 GPU memory bandwidth comes from a lookup table of ~35 common NVIDIA cards
 (vendor datasheet figures — substring-matched against the `nvidia-smi` device
@@ -157,7 +186,8 @@ inputs, then an aligned table with these columns:
 | `REPO` | Hugging Face repository id |
 | `FILES` | Number of `.gguf` files in the repo |
 | `SIZE` | Total size of all standalone GGUF files |
-| `FIT` | 0–100 memory-fit score (100 = comfortable headroom; 0 = doesn't fit) |
+| `FIT` | 0–100 memory-fit score for combined RAM + all GPU VRAM (100 = comfortable headroom; 0 = doesn't fit) |
+| `MODE` | Placement of the fastest fitting quant: `GPU`, `GPU+CPU`, or `CPU` |
 | `CONTEXT` | Maximum context window from GGUF metadata |
 | `ARCH` | Model architecture from GGUF metadata |
 | `SPEED` | Fastest quant with estimated tok/s (e.g. `Q4_K_M ~127tok/s`) |
@@ -168,7 +198,7 @@ inputs, then an aligned table with these columns:
 The footer legend explains each column in plain language:
 
 ```
-FIT: 0-100 memory-fit score (100 = comfortable headroom; 0 = does not fit RAM+VRAM). SPEED/PRECISION: the quant that maximizes each — tok/s from a memory-bandwidth model (verify against `llama-bench` on your machine), quality % from published per-quant perplexity measurements ("~" = extrapolated, not directly measured for this architecture). BALANCED: the quant with the best average of speed and quality, both normalized to this model's own quant options — a middle ground when you don't want either extreme. See docs/QUANT_SCORING.md for methodology and sources; override RAM bandwidth with --ram-bandwidth-gbps if you've measured your own.
+FIT: 0-100 memory-fit score for RAM+all GPU VRAM combined (100 = comfortable headroom; 0 = does not fit). MODE: placement of the fastest fitting quant — GPU, GPU+CPU, or CPU — using all usable GPU VRAM. SPEED/PRECISION: the quant that maximizes each — tok/s from a memory-bandwidth model (verify against `llama-bench` on your machine), quality % from published per-quant perplexity measurements ("~" = extrapolated, not directly measured for this architecture). BALANCED: the quant with the best average of speed and quality, both normalized to this model's own quant options — a middle ground when you don't want either extreme. See docs/QUANT_SCORING.md for methodology and sources; override RAM bandwidth with --ram-bandwidth-gbps if you've measured your own.
 ```
 
 The `"~"` prefix on SPEED and PRECISION values means the estimate is
@@ -193,9 +223,9 @@ memory, because they cannot be loaded standalone.
 - No AMD/Apple GPU bandwidth table — matches this codebase's existing
   NVIDIA-only detection scope (`src/gpu.rs`). Adding AMD (`rocm-smi`) or
   Apple (`system_profiler`) detection is a separate, larger change.
-- No multi-GPU tensor-parallel throughput model — SPEED uses the single GPU
-  with the most free VRAM as the reference device; multi-GPU split
-  throughput is non-linear and isn't modeled.
+- No interconnect topology model (NVLink vs PCIe) for multi-GPU SPEED —
+  layer split uses weighted harmonic bandwidth and row split uses a fixed
+  sublinear scaling factor, both marked extrapolated.
 - No blended numeric score across FIT/SPEED/PRECISION — BALANCED picks a
   quant, not a score; it never averages SPEED's tokens/sec against
   PRECISION's quality points into one opaque number (see above for why that

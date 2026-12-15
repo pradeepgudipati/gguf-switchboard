@@ -2304,6 +2304,7 @@ mod review_fix_tests {
             free_vram_mb: 12288,
             system_ram_mb: 65536,
             hardware_fingerprint: String::new(),
+            vram_override_mb: None,
         };
         let mut kept = model();
         keep_configured_layout(&mut kept, &blind, None, Some(999));

@@ -13,11 +13,21 @@ GGUF Switchboard detects available VRAM via nvidia-smi:
 vram_gb = 12
 ```
 
-VRAM is detected as the sum of all GPUs. Set `vram_gb` only to override it, for example when you share VRAM with a display or other apps.
+VRAM is detected per GPU via `nvidia-smi` and summed across all GPUs for aggregate capacity. Per-card usable budgets subtract `fit.vram_reserve_mb` from each card's free VRAM; cards with no usable budget are excluded from splits. Set `vram_gb` only to override total capacity, for example when you share VRAM with a display or other apps.
+
+## Multi-GPU planning
+
+The fit planner uses all detected GPUs' VRAM:
+
+- `vram_gb` (when set) caps the aggregate budget and is distributed across the per-card usable budgets proportionally to each card's free memory.
+- `fit.multi_gpu = "auto"` computes `--tensor-split` from post-reserve usable VRAM per card, not raw free memory. A GPU with zero usable budget gets weight `0`.
+- llama.cpp's layer/tensor split is checked against each card's budget, not only the aggregate total.
+- vLLM `--tensor-parallel-size` picks the smallest GPU prefix whose equal shard fits every card; `--gpu-memory-utilization` uses the minimum per-card free-after-reserve ratio so one busy card cannot be overcommitted.
+- The vLLM registry fit gate for GPU-resident weights uses equal-shard capacity (`min(card_total) × GPU count`), while llama.cpp keeps the combined VRAM + system RAM capacity because layers can offload to CPU.
 
 ## Auto GPU layers (auto_ngl)
 
-When `auto_ngl = true`, GGUF Switchboard automatically picks the number of GPU layers based on free VRAM and model size:
+When `auto_ngl = true`, GGUF Switchboard automatically picks the number of GPU layers based on free VRAM summed across all GPUs and model size:
 
 ```toml
 # config.toml
@@ -40,7 +50,7 @@ The ModelFitPlanner (on by default, `[fit]` section in `config.toml`) plans llam
 # config.toml
 [fit]
 enabled = true
-vram_reserve_mb = 512
+vram_reserve_mb = 2048
 max_attempts = 5
 cache_profiles = true
 ```
@@ -76,7 +86,7 @@ memory_usage_threshold = 90
 | `vram_gb` | Override of detected VRAM in GB | detected |
 | `auto_ngl` | Auto-pick GPU layers | false |
 | `fit.enabled` | Enable ModelFitPlanner | true |
-| `fit.vram_reserve_mb` | VRAM reserved for system | 512 |
+| `fit.vram_reserve_mb` | Per-GPU VRAM reserved for system/KV | 2048 |
 | `fit.max_attempts` | Max OOM fallback attempts | 5 |
 | `fit.cache_profiles` | Cache embedding/reranker profiles | true |
 

@@ -91,7 +91,7 @@ pub async fn cmd_search(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let capacity_bytes = total_ram_mb
         .saturating_add(total_vram_mb)
         .saturating_mul(1024 * 1024);
-    let hw = HardwareCtx::detect(ram_bandwidth_override);
+    let hw = HardwareCtx::detect_with_split(ram_bandwidth_override, configured_fit_split_mode());
 
     let estimates = stream::iter(hits.iter().enumerate().map(|(index, hit)| {
         let client = client.clone();
@@ -118,25 +118,7 @@ pub async fn cmd_search(args: &[String]) -> Result<(), Box<dyn std::error::Error
     }
 
     println!("{}", format_hardware_summary(total_ram_mb, total_vram_mb));
-    if let Some(gpu) = hw.gpus.first() {
-        let (bandwidth, confidence) = quant_profile::gpu_bandwidth_gbps(&gpu.name);
-        println!(
-            "Speed model inputs: GPU bandwidth {:.0} GB/s ({}{}) | RAM bandwidth {:.0} GB/s (assumed) | GPU efficiency 0.55 | CPU efficiency 0.35",
-            bandwidth,
-            gpu.name,
-            if confidence == quant_profile::Confidence::Extrapolated {
-                ", unrecognized model — fallback estimate"
-            } else {
-                ""
-            },
-            hw.ram_bandwidth_gbps,
-        );
-    } else {
-        println!(
-            "Speed model inputs: no NVIDIA GPU detected — CPU-only estimate at {:.0} GB/s RAM bandwidth (assumed) | CPU efficiency 0.35",
-            hw.ram_bandwidth_gbps
-        );
-    }
+    println!("{}", format_speed_model_inputs(&hw));
     println!();
     if let Some(note) = org_note {
         println!("{note}");
@@ -144,14 +126,15 @@ pub async fn cmd_search(args: &[String]) -> Result<(), Box<dyn std::error::Error
     }
     print!("{}", render_search_table(&hits, &assessments));
     println!(
-        "FIT: 0-100 memory-fit score (100 = comfortable headroom; 0 = does not fit RAM+VRAM). \
-         SPEED/PRECISION: the quant that maximizes each — tok/s from a memory-bandwidth model \
-         (verify against `llama-bench` on your machine), quality % from published per-quant \
-         perplexity measurements (\"~\" = extrapolated, not directly measured for this \
-         architecture). BALANCED: the quant with the best average of speed and quality, both \
-         normalized to this model's own quant options — a middle ground when you don't want \
-         either extreme. See docs/QUANT_SCORING.md for methodology and sources; override RAM \
-         bandwidth with --ram-bandwidth-gbps if you've measured your own."
+        "FIT: 0-100 memory-fit score for RAM+all GPU VRAM combined (100 = comfortable headroom; \
+         0 = does not fit). MODE: placement of the fastest fitting quant — GPU, GPU+CPU, or CPU \
+         — using all usable GPU VRAM. SPEED/PRECISION: the quant that maximizes each — tok/s \
+         from a memory-bandwidth model (verify against `llama-bench` on your machine), quality % \
+         from published per-quant perplexity measurements (\"~\" = extrapolated, not directly \
+         measured for this architecture). BALANCED: the quant with the best average of speed and \
+         quality, both normalized to this model's own quant options — a middle ground when you \
+         don't want either extreme. See docs/QUANT_SCORING.md for methodology and sources; \
+         override RAM bandwidth with --ram-bandwidth-gbps if you've measured your own."
     );
     if let Some(command) = sample_pull_command(&hits, &assessments) {
         println!("{command}");
@@ -453,6 +436,80 @@ fn format_hardware_summary(total_ram_mb: u64, total_vram_mb: u64) -> String {
     )
 }
 
+fn format_speed_model_inputs(hw: &HardwareCtx) -> String {
+    if hw.gpus.is_empty() {
+        return format!(
+            "Speed model inputs: no NVIDIA GPU detected — CPU-only estimate at {:.0} GB/s RAM bandwidth (assumed) | CPU efficiency 0.35",
+            hw.ram_bandwidth_gbps
+        );
+    }
+    if hw.gpus.len() == 1 {
+        let gpu = &hw.gpus[0];
+        let (bandwidth, confidence) = quant_profile::gpu_bandwidth_gbps(&gpu.name);
+        return format!(
+            "Speed model inputs: GPU bandwidth {:.0} GB/s ({}{}) | RAM bandwidth {:.0} GB/s (assumed) | GPU efficiency 0.55 | CPU efficiency 0.35",
+            bandwidth,
+            gpu.name,
+            if confidence == quant_profile::Confidence::Extrapolated {
+                ", unrecognized model — fallback estimate"
+            } else {
+                ""
+            },
+            hw.ram_bandwidth_gbps,
+        );
+    }
+    let cards = hw
+        .gpus
+        .iter()
+        .map(|gpu| {
+            let (bandwidth, confidence) = quant_profile::gpu_bandwidth_gbps(&gpu.name);
+            format!(
+                "GPU{} {} {:.0} GB/s{}",
+                gpu.index,
+                gpu.name,
+                bandwidth,
+                if confidence == quant_profile::Confidence::Extrapolated {
+                    ", fallback"
+                } else {
+                    ""
+                }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let usable_gb = hw
+        .usable_gpu_budgets()
+        .iter()
+        .map(|budget| budget.usable_mb)
+        .sum::<u64>() as f64
+        / 1024.0;
+    format!(
+        "Speed model inputs: {cards} | usable GPU VRAM {:.1} GiB | multi-GPU {} | RAM bandwidth {:.0} GB/s (assumed) | GPU efficiency 0.55 | CPU efficiency 0.35",
+        usable_gb,
+        hw.split_mode.label(),
+        hw.ram_bandwidth_gbps,
+    )
+}
+
+/// Read `[fit].split_mode` from the config the CLI would use so multi-GPU
+/// speed estimates follow layer vs row split. Falls back to layer split.
+fn configured_fit_split_mode() -> quant_profile::SpeedSplitMode {
+    let Ok(content) = std::fs::read_to_string(resolve_config_toml_path()) else {
+        return quant_profile::SpeedSplitMode::Layer;
+    };
+    let Ok(value) = toml::from_str::<toml::Value>(&content) else {
+        return quant_profile::SpeedSplitMode::Layer;
+    };
+    match value
+        .get("fit")
+        .and_then(|fit| fit.get("split_mode"))
+        .and_then(toml::Value::as_str)
+    {
+        Some(mode) if mode.eq_ignore_ascii_case("row") => quant_profile::SpeedSplitMode::Row,
+        _ => quant_profile::SpeedSplitMode::Layer,
+    }
+}
+
 fn sample_pull_command(hits: &[Value], assessments: &[SearchAssessment]) -> Option<String> {
     hits.iter().zip(assessments).find_map(|(hit, assessment)| {
         let repository = hit.get("id").and_then(Value::as_str)?;
@@ -542,6 +599,10 @@ fn render_search_table(hits: &[Value], assessments: &[SearchAssessment]) -> Stri
             let fit = assessment
                 .map(|value| format!("{:.0}", value.fit_score))
                 .unwrap_or_else(|| "-".to_string());
+            let mode = assessment
+                .and_then(|value| value.gpu_mode)
+                .map(|mode| mode.label().to_string())
+                .unwrap_or_else(|| "-".to_string());
             let speed = assessment
                 .and_then(|value| value.fastest.as_ref())
                 .map(|f| format!("{} ~{:.0}tok/s", f.quant, f.tokens_per_sec))
@@ -571,8 +632,8 @@ fn render_search_table(hits: &[Value], assessments: &[SearchAssessment]) -> Stri
                 })
                 .unwrap_or_else(|| "-".to_string());
             (
-                id, siblings, size_mb, supported, fit, context, arch, speed, balanced, precision,
-                quants,
+                id, siblings, size_mb, supported, fit, mode, context, arch, speed, balanced,
+                precision, quants,
             )
         })
         .collect::<Vec<_>>();
@@ -589,7 +650,8 @@ fn render_search_table(hits: &[Value], assessments: &[SearchAssessment]) -> Stri
                 6 => &row.6,
                 7 => &row.7,
                 8 => &row.8,
-                _ => &row.9,
+                9 => &row.9,
+                _ => &row.10,
             };
             width.max(value.len())
         })
@@ -599,25 +661,38 @@ fn render_search_table(hits: &[Value], assessments: &[SearchAssessment]) -> Stri
     let size_width = width("SIZE", 2);
     let supported_width = width("SUPPORTED", 3);
     let fit_width = width("FIT", 4);
-    let context_width = width("CONTEXT", 5);
-    let arch_width = width("ARCH", 6);
-    let speed_width = width("SPEED", 7);
-    let balanced_width = width("BALANCED", 8);
-    let precision_width = width("PRECISION", 9);
+    let mode_width = width("MODE", 5);
+    let context_width = width("CONTEXT", 6);
+    let arch_width = width("ARCH", 7);
+    let speed_width = width("SPEED", 8);
+    let balanced_width = width("BALANCED", 9);
+    let precision_width = width("PRECISION", 10);
 
     let mut output = String::new();
     writeln!(
         output,
-        "{:<repo_width$} | {:>files_width$} | {:>size_width$} | {:<supported_width$} | {:>fit_width$} | {:<context_width$} | {:<arch_width$} | {:<speed_width$} | {:<balanced_width$} | {:<precision_width$} | QUANT",
-        "REPO", "FILES", "SIZE", "SUPPORTED", "FIT", "CONTEXT", "ARCH", "SPEED", "BALANCED", "PRECISION"
+        "{:<repo_width$} | {:>files_width$} | {:>size_width$} | {:<supported_width$} | {:>fit_width$} | {:<mode_width$} | {:<context_width$} | {:<arch_width$} | {:<speed_width$} | {:<balanced_width$} | {:<precision_width$} | QUANT",
+        "REPO", "FILES", "SIZE", "SUPPORTED", "FIT", "MODE", "CONTEXT", "ARCH", "SPEED", "BALANCED", "PRECISION"
     )
     .expect("writing to a String cannot fail");
-    for (repo, files, size, supported, fit, context, arch, speed, balanced, precision, quants) in
-        rows
+    for (
+        repo,
+        files,
+        size,
+        supported,
+        fit,
+        mode,
+        context,
+        arch,
+        speed,
+        balanced,
+        precision,
+        quants,
+    ) in rows
     {
         writeln!(
             output,
-            "{repo:<repo_width$} | {files:>files_width$} | {size:>size_width$} | {supported:<supported_width$} | {fit:>fit_width$} | {context:<context_width$} | {arch:<arch_width$} | {speed:<speed_width$} | {balanced:<balanced_width$} | {precision:<precision_width$} | {quants}"
+            "{repo:<repo_width$} | {files:>files_width$} | {size:>size_width$} | {supported:<supported_width$} | {fit:>fit_width$} | {mode:<mode_width$} | {context:<context_width$} | {arch:<arch_width$} | {speed:<speed_width$} | {balanced:<balanced_width$} | {precision:<precision_width$} | {quants}"
         )
         .expect("writing to a String cannot fail");
     }
@@ -642,7 +717,7 @@ pub async fn cmd_files(args: &[String]) -> Result<(), Box<dyn std::error::Error>
         return Ok(());
     }
 
-    let hw = HardwareCtx::detect(None);
+    let hw = HardwareCtx::detect_with_split(None, configured_fit_split_mode());
     print!("{}", render_files_report(&repo, &entries, &hw));
     Ok(())
 }
@@ -3380,6 +3455,9 @@ struct SearchAssessment {
     /// [`quant_profile::fit_score`] — continuous replacement for the old
     /// binary "Supported: Yes/No".
     fit_score: f32,
+    /// Placement of the fastest fitting quant (GPU / GPU+CPU / CPU), based on
+    /// all usable GPU VRAM budgets.
+    gpu_mode: Option<quant_profile::SpeedMode>,
     /// The supported quant with the highest estimated tokens/sec.
     fastest: Option<QuantRecommendation>,
     /// The supported quant with the highest precision-retention score.
@@ -3657,6 +3735,7 @@ fn assess_repository(
         .map(|option| option.quant.clone());
 
     let mut fastest: Option<QuantRecommendation> = None;
+    let mut fastest_mode: Option<quant_profile::SpeedMode> = None;
     let mut best_precision: Option<QuantRecommendation> = None;
     let mut scored = Vec::with_capacity(quants.len());
     for option in &quants {
@@ -3666,6 +3745,7 @@ fn assess_repository(
             .as_ref()
             .is_none_or(|current| speed.tokens_per_sec > current.tokens_per_sec)
         {
+            fastest_mode = Some(speed.mode);
             fastest = Some(QuantRecommendation {
                 quant: option.quant.clone(),
                 tokens_per_sec: speed.tokens_per_sec,
@@ -3691,6 +3771,7 @@ fn assess_repository(
         quants,
         recommended_quant,
         fit_score,
+        gpu_mode: fastest_mode,
         fastest,
         best_precision,
         balanced,
@@ -3824,11 +3905,11 @@ mod tests {
         ModelOption, QuantRecommendation, SearchAssessment, UpdateStatus, assess_repository,
         balanced_quant, chat_url_from_config, classify_gguf_update, complete_model_options,
         extract_quant, extract_speed_stats, filter_hits_by_org, find_renamed_matches,
-        format_hardware_summary, is_auxiliary_model_file, is_standalone_model, is_supported,
-        normalize_oid, parse_check_updates_args, parse_connections, parse_update_args,
-        refresh_url_from_config, render_files_report, render_search_table,
-        resolve_default_models_dir_inner, resolve_vllm_registry_path, sample_pull_command,
-        select_quant_entry, sha256_hex_file,
+        format_hardware_summary, format_speed_model_inputs, is_auxiliary_model_file,
+        is_standalone_model, is_supported, normalize_oid, parse_check_updates_args,
+        parse_connections, parse_update_args, refresh_url_from_config, render_files_report,
+        render_search_table, resolve_default_models_dir_inner, resolve_vllm_registry_path,
+        sample_pull_command, select_quant_entry, sha256_hex_file,
     };
     use crate::config::hf_download::HfTreeEntry;
     use crate::quant_profile;
@@ -4387,6 +4468,7 @@ mod tests {
                 }],
                 recommended_quant: Some("Q4_K_M".to_string()),
                 fit_score: 95.0,
+                gpu_mode: Some(quant_profile::SpeedMode::FullGpu),
                 fastest: Some(QuantRecommendation {
                     quant: "Q4_K_M".to_string(),
                     tokens_per_sec: 42.0,
@@ -4410,12 +4492,14 @@ mod tests {
         let header = table.lines().next().unwrap();
         assert!(header.contains("SUPPORTED"));
         assert!(header.contains("FIT"));
+        assert!(header.contains("MODE"));
         assert!(header.contains("SPEED"));
         assert!(header.contains("BALANCED"));
         assert!(header.contains("PRECISION"));
         assert!(table.lines().any(|line| line.contains("org/gemma-small")
             && line.contains("Yes")
             && line.contains("95")
+            && line.contains("GPU")
             && line.contains("42tok/s")
             && line.contains("96.7%")));
         assert!(table.lines().any(|line| line.contains("org/gemma-large")
@@ -4429,6 +4513,69 @@ mod tests {
             format_hardware_summary(65_536, 24_576),
             "Hardware: System RAM 64.0 GiB | NVIDIA VRAM 24.0 GiB | Total 88.0 GiB"
         );
+    }
+
+    #[test]
+    fn speed_model_inputs_report_all_gpus() {
+        let gpu = |index: usize, name: &str, free_mb: u64| crate::gpu::GpuDeviceInfo {
+            index,
+            name: name.to_string(),
+            total_mb: free_mb,
+            free_mb,
+            used_mb: 0,
+            ..Default::default()
+        };
+        let single = HardwareCtx {
+            gpus: vec![gpu(0, "NVIDIA GeForce RTX 4090", 24_000)],
+            ram_bandwidth_gbps: 40.0,
+            split_mode: quant_profile::SpeedSplitMode::Layer,
+        };
+        assert!(format_speed_model_inputs(&single).contains("GPU bandwidth 1008 GB/s"));
+        let multi = HardwareCtx {
+            gpus: vec![
+                gpu(0, "NVIDIA GeForce RTX 4090", 24_000),
+                gpu(1, "NVIDIA GeForce RTX 4090", 24_000),
+            ],
+            ram_bandwidth_gbps: 40.0,
+            split_mode: quant_profile::SpeedSplitMode::Layer,
+        };
+        let line = format_speed_model_inputs(&multi);
+        assert!(line.contains("GPU0 NVIDIA GeForce RTX 4090"));
+        assert!(line.contains("GPU1 NVIDIA GeForce RTX 4090"));
+        assert!(line.contains("usable GPU VRAM"));
+        assert!(line.contains("multi-GPU layer"));
+    }
+
+    #[test]
+    fn search_assessment_reports_gpu_mode_from_multi_gpu_budgets() {
+        let hit =
+            serde_json::json!({"id": "org/model", "tags": [], "gguf": {"architecture": "llama"}});
+        let entries = [tree_entry("model-Q4_K_M.gguf", 8_000)];
+        let hw = HardwareCtx {
+            gpus: vec![
+                crate::gpu::GpuDeviceInfo {
+                    index: 0,
+                    name: "NVIDIA GeForce RTX 4090".to_string(),
+                    total_mb: 24_564,
+                    free_mb: 22_000,
+                    used_mb: 2_564,
+                    ..Default::default()
+                },
+                crate::gpu::GpuDeviceInfo {
+                    index: 1,
+                    name: "NVIDIA GeForce RTX 4090".to_string(),
+                    total_mb: 24_564,
+                    free_mb: 22_000,
+                    used_mb: 2_564,
+                    ..Default::default()
+                },
+            ],
+            ram_bandwidth_gbps: 40.0,
+            split_mode: quant_profile::SpeedSplitMode::Layer,
+        };
+        let assessment = assess_repository(&hit, &entries, 16_000, &hw);
+        assert_eq!(assessment.gpu_mode, Some(quant_profile::SpeedMode::FullGpu));
+        assert!(assessment.supported);
     }
 
     #[test]
@@ -4446,6 +4593,7 @@ mod tests {
                 }],
                 recommended_quant: Some("Q4_K_M".to_string()),
                 fit_score: 95.0,
+                gpu_mode: None,
                 fastest: Some(QuantRecommendation {
                     quant: "Q4_K_M".to_string(),
                     tokens_per_sec: 42.0,
@@ -4480,6 +4628,7 @@ mod tests {
             quants: vec![],
             recommended_quant: Some("Q4_K_M".to_string()),
             fit_score: 90.0,
+            gpu_mode: None,
             fastest: Some(QuantRecommendation {
                 quant: "Q3_K_M".to_string(),
                 tokens_per_sec: 55.0,
@@ -4509,6 +4658,7 @@ mod tests {
             quants: vec![],
             recommended_quant: Some("Q4_K_M".to_string()),
             fit_score: 90.0,
+            gpu_mode: None,
             fastest: Some(QuantRecommendation {
                 quant: "Q4_K_M".to_string(),
                 tokens_per_sec: 42.0,
@@ -4558,6 +4708,8 @@ mod tests {
                     bandwidth_gbps: 0.0,
                     efficiency_factor: 0.0,
                     confidence: quant_profile::Confidence::Measured,
+                    gpu_count: 0,
+                    split_mode: None,
                 },
                 quant_profile::quant_quality("Q2_K"),
             ),
@@ -4570,6 +4722,8 @@ mod tests {
                     bandwidth_gbps: 0.0,
                     efficiency_factor: 0.0,
                     confidence: quant_profile::Confidence::Measured,
+                    gpu_count: 0,
+                    split_mode: None,
                 },
                 quant_profile::quant_quality("Q4_K_M"),
             ),
@@ -4582,6 +4736,8 @@ mod tests {
                     bandwidth_gbps: 0.0,
                     efficiency_factor: 0.0,
                     confidence: quant_profile::Confidence::Measured,
+                    gpu_count: 0,
+                    split_mode: None,
                 },
                 quant_profile::quant_quality("Q8_0"),
             ),

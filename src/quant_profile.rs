@@ -244,6 +244,12 @@ const CPU_EFFICIENCY_FACTOR: f64 = 0.35;
 /// headroom for KV-cache and context.
 const VRAM_USABLE_FRACTION: f64 = 0.9;
 
+/// Sublinear scaling factor for row/tensor-parallel multi-GPU generation.
+/// Layer split is modeled separately with a weighted harmonic bandwidth;
+/// row split can overlap work across GPUs but sync/communication overhead
+/// keeps scaling below linear. Always treated as extrapolated.
+const ROW_SPLIT_EFFICIENCY: f64 = 0.8;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpeedMode {
     /// Entire model fits in free VRAM.
@@ -264,6 +270,26 @@ impl SpeedMode {
     }
 }
 
+/// Multi-GPU split model used for speed estimation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SpeedSplitMode {
+    /// llama.cpp default: layers are split across GPUs (weighted harmonic
+    /// bandwidth; equal cards do not get N× bandwidth).
+    #[default]
+    Layer,
+    /// Tensor-parallel/row split: aggregate bandwidth with sublinear scaling.
+    Row,
+}
+
+impl SpeedSplitMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            SpeedSplitMode::Layer => "layer",
+            SpeedSplitMode::Row => "row",
+        }
+    }
+}
+
 /// Estimated generation speed for one quant on the detected/assumed hardware.
 /// Carries every input the formula used, per the module's transparency goal.
 #[derive(Debug, Clone, PartialEq)]
@@ -274,6 +300,11 @@ pub struct SpeedEstimate {
     pub bandwidth_gbps: f64,
     pub efficiency_factor: f64,
     pub confidence: Confidence,
+    /// Number of GPUs contributing usable VRAM to the placement.
+    pub gpu_count: usize,
+    /// Multi-GPU split model used for the estimate, when more than one GPU
+    /// contributed.
+    pub split_mode: Option<&'static str>,
 }
 
 /// Detected (or overridden) hardware context used for speed estimation.
@@ -281,20 +312,31 @@ pub struct SpeedEstimate {
 pub struct HardwareCtx {
     pub gpus: Vec<GpuDeviceInfo>,
     pub ram_bandwidth_gbps: f64,
+    pub split_mode: SpeedSplitMode,
 }
 
 impl HardwareCtx {
     /// Probe live hardware (NVIDIA GPUs via `nvidia-smi`; RAM bandwidth uses
     /// the documented default unless overridden).
     pub fn detect(ram_bandwidth_override: Option<f64>) -> Self {
+        Self::detect_with_split(ram_bandwidth_override, SpeedSplitMode::default())
+    }
+
+    /// Probe live hardware with an explicit multi-GPU split model.
+    pub fn detect_with_split(
+        ram_bandwidth_override: Option<f64>,
+        split_mode: SpeedSplitMode,
+    ) -> Self {
         Self {
             gpus: crate::gpu::probe_all_gpus(),
             ram_bandwidth_gbps: ram_bandwidth_override.unwrap_or(RAM_BANDWIDTH_GBPS_DEFAULT),
+            split_mode,
         }
     }
 
-    fn free_vram_mb(&self) -> u64 {
-        self.gpus.iter().map(|g| g.free_mb).sum()
+    /// Per-GPU usable budgets shared with the fit planner/speed model.
+    pub fn usable_gpu_budgets(&self) -> Vec<crate::gpu::GpuBudget> {
+        crate::gpu::usable_gpu_budgets_fraction(&self.gpus, VRAM_USABLE_FRACTION)
     }
 
     fn best_gpu(&self) -> Option<&GpuDeviceInfo> {
@@ -314,6 +356,76 @@ pub fn gpu_bandwidth_gbps(name: &str) -> (f64, Confidence) {
     (GPU_BANDWIDTH_FALLBACK_GBPS, Confidence::Extrapolated)
 }
 
+fn describe_gpu_budgets(budgets: &[crate::gpu::GpuBudget]) -> String {
+    if budgets.len() == 1 {
+        return budgets[0].name.clone();
+    }
+    if budgets.iter().all(|budget| budget.name == budgets[0].name) {
+        return format!("{}x {}", budgets.len(), budgets[0].name);
+    }
+    budgets
+        .iter()
+        .map(|budget| budget.name.as_str())
+        .collect::<Vec<_>>()
+        .join(" + ")
+}
+
+/// Weighted effective GPU bandwidth for a set of per-card usable budgets.
+/// Layer split uses a weighted harmonic mean (sequential layers, equal cards
+/// do not scale); row split uses parallel aggregate bandwidth with a
+/// conservative sublinear efficiency factor.
+fn effective_gpu_bandwidth(
+    budgets: &[crate::gpu::GpuBudget],
+    split: SpeedSplitMode,
+) -> (f64, Confidence, String) {
+    let total_usable: u64 = budgets.iter().map(|budget| budget.usable_mb).sum();
+    if budgets.is_empty() || total_usable == 0 {
+        return (0.0, Confidence::Extrapolated, "none".to_string());
+    }
+    let cards: Vec<(f64, f64, Confidence)> = budgets
+        .iter()
+        .map(|budget| {
+            let (bandwidth, confidence) = gpu_bandwidth_gbps(&budget.name);
+            let weight = budget.usable_mb as f64 / total_usable as f64;
+            (weight, bandwidth, confidence)
+        })
+        .collect();
+    let confidence = if budgets.len() > 1
+        || cards
+            .iter()
+            .any(|(_, _, confidence)| *confidence == Confidence::Extrapolated)
+    {
+        Confidence::Extrapolated
+    } else {
+        Confidence::Measured
+    };
+    let name = describe_gpu_budgets(budgets);
+    if budgets.len() == 1 {
+        return (cards[0].1, confidence, name);
+    }
+    let effective = match split {
+        SpeedSplitMode::Layer => {
+            let inverse: f64 = cards
+                .iter()
+                .map(|(weight, bandwidth, _)| weight / bandwidth.max(1.0))
+                .sum();
+            if inverse > 0.0 { 1.0 / inverse } else { 0.0 }
+        }
+        SpeedSplitMode::Row => {
+            let bottleneck = cards
+                .iter()
+                .map(|(weight, bandwidth, _)| weight / bandwidth.max(1.0))
+                .fold(0.0_f64, f64::max);
+            if bottleneck > 0.0 {
+                (1.0 / bottleneck) * ROW_SPLIT_EFFICIENCY
+            } else {
+                0.0
+            }
+        }
+    };
+    (effective, confidence, name)
+}
+
 /// Estimate tokens/sec for a quant of `model_bytes` on `hw`.
 pub fn estimate_speed(model_bytes: u64, hw: &HardwareCtx) -> SpeedEstimate {
     let model_gb = model_bytes as f64 / 1_000_000_000.0;
@@ -325,10 +437,12 @@ pub fn estimate_speed(model_bytes: u64, hw: &HardwareCtx) -> SpeedEstimate {
             bandwidth_gbps: 0.0,
             efficiency_factor: 0.0,
             confidence: Confidence::Extrapolated,
+            gpu_count: 0,
+            split_mode: None,
         };
     }
 
-    let Some(best_gpu) = hw.best_gpu() else {
+    if hw.gpus.is_empty() {
         let tokens_per_sec = (hw.ram_bandwidth_gbps / model_gb) * CPU_EFFICIENCY_FACTOR;
         let estimate = SpeedEstimate {
             tokens_per_sec,
@@ -337,24 +451,46 @@ pub fn estimate_speed(model_bytes: u64, hw: &HardwareCtx) -> SpeedEstimate {
             bandwidth_gbps: hw.ram_bandwidth_gbps,
             efficiency_factor: CPU_EFFICIENCY_FACTOR,
             confidence: Confidence::Extrapolated,
+            gpu_count: 0,
+            split_mode: None,
         };
         log_estimate(model_gb, &estimate);
         return estimate;
-    };
+    }
 
-    let (bandwidth_gbps, bw_confidence) = gpu_bandwidth_gbps(&best_gpu.name);
+    let budgets = hw.usable_gpu_budgets();
+    let (bandwidth_gbps, bw_confidence, gpu_name) =
+        effective_gpu_bandwidth(&budgets, hw.split_mode);
+    let split_mode = (budgets.len() > 1).then(|| hw.split_mode.label());
+    let usable_gpu_mb: u64 = budgets.iter().map(|budget| budget.usable_mb).sum();
     // MiB (as reported by nvidia-smi) treated as ~GB; within a few percent at
     // this scale, well inside the error bars of the rest of this estimate.
-    let usable_vram_gb = (hw.free_vram_mb() as f64 / 1024.0) * VRAM_USABLE_FRACTION;
+    let usable_vram_gb = usable_gpu_mb as f64 / 1024.0;
 
-    let estimate = if model_gb <= usable_vram_gb {
+    let estimate = if budgets.is_empty() || usable_vram_gb <= 0.0 {
+        // GPU is present but has no usable memory right now: everything is
+        // RAM-bound, keeping the best device name for transparency.
+        let best_name = hw.best_gpu().map(|gpu| gpu.name.clone());
+        SpeedEstimate {
+            tokens_per_sec: (hw.ram_bandwidth_gbps / model_gb) * CPU_EFFICIENCY_FACTOR,
+            mode: SpeedMode::PartialOffload,
+            gpu_name: best_name,
+            bandwidth_gbps: hw.ram_bandwidth_gbps,
+            efficiency_factor: CPU_EFFICIENCY_FACTOR,
+            confidence: Confidence::Extrapolated,
+            gpu_count: 0,
+            split_mode: None,
+        }
+    } else if model_gb <= usable_vram_gb {
         SpeedEstimate {
             tokens_per_sec: (bandwidth_gbps / model_gb) * GPU_EFFICIENCY_FACTOR,
             mode: SpeedMode::FullGpu,
-            gpu_name: Some(best_gpu.name.clone()),
+            gpu_name: Some(gpu_name),
             bandwidth_gbps,
             efficiency_factor: GPU_EFFICIENCY_FACTOR,
             confidence: bw_confidence,
+            gpu_count: budgets.len(),
+            split_mode,
         }
     } else {
         let offload_fraction = ((model_gb - usable_vram_gb) / model_gb).clamp(0.0, 1.0);
@@ -365,10 +501,12 @@ pub fn estimate_speed(model_bytes: u64, hw: &HardwareCtx) -> SpeedEstimate {
         SpeedEstimate {
             tokens_per_sec: (effective_bandwidth / model_gb) * effective_efficiency,
             mode: SpeedMode::PartialOffload,
-            gpu_name: Some(best_gpu.name.clone()),
+            gpu_name: Some(gpu_name),
             bandwidth_gbps: effective_bandwidth,
             efficiency_factor: effective_efficiency,
             confidence: Confidence::Extrapolated,
+            gpu_count: budgets.len(),
+            split_mode,
         }
     };
     log_estimate(model_gb, &estimate);
@@ -384,6 +522,8 @@ fn log_estimate(model_gb: f64, estimate: &SpeedEstimate) {
         bandwidth_gbps = estimate.bandwidth_gbps,
         efficiency_factor = estimate.efficiency_factor,
         confidence = ?estimate.confidence,
+        gpu_count = estimate.gpu_count,
+        split_mode = estimate.split_mode.unwrap_or("none"),
         "quant_profile: speed estimate inputs"
     );
 }
@@ -511,6 +651,7 @@ mod tests {
         let hw = HardwareCtx {
             gpus: vec![gpu("NVIDIA GeForce RTX 4090", 20_000)],
             ram_bandwidth_gbps: RAM_BANDWIDTH_GBPS_DEFAULT,
+            split_mode: SpeedSplitMode::default(),
         };
         // 5 GB model, plenty of free VRAM.
         let estimate = estimate_speed(5_000_000_000, &hw);
@@ -528,6 +669,7 @@ mod tests {
         let hw = HardwareCtx {
             gpus: vec![gpu("NVIDIA GeForce RTX 3060", 8_000)],
             ram_bandwidth_gbps: RAM_BANDWIDTH_GBPS_DEFAULT,
+            split_mode: SpeedSplitMode::default(),
         };
         // 20 GB model vs ~7.2 GB usable VRAM: mostly CPU-offloaded.
         let estimate = estimate_speed(20_000_000_000, &hw);
@@ -537,9 +679,90 @@ mod tests {
         let full_gpu_hw = HardwareCtx {
             gpus: vec![gpu("NVIDIA GeForce RTX 3060", 40_000)],
             ram_bandwidth_gbps: RAM_BANDWIDTH_GBPS_DEFAULT,
+            split_mode: SpeedSplitMode::default(),
         };
         let full_estimate = estimate_speed(20_000_000_000, &full_gpu_hw);
         assert!(estimate.tokens_per_sec < full_estimate.tokens_per_sec);
+    }
+
+    #[test]
+    fn speed_multi_gpu_layer_split_uses_harmonic_bandwidth() {
+        let hw = HardwareCtx {
+            gpus: vec![
+                gpu("NVIDIA GeForce RTX 4090", 20_000),
+                gpu("NVIDIA GeForce RTX 4090", 20_000),
+            ],
+            ram_bandwidth_gbps: RAM_BANDWIDTH_GBPS_DEFAULT,
+            split_mode: SpeedSplitMode::Layer,
+        };
+        // 20 GB model fits across both cards' usable VRAM.
+        let estimate = estimate_speed(20_000_000_000, &hw);
+        assert_eq!(estimate.mode, SpeedMode::FullGpu);
+        assert_eq!(estimate.gpu_count, 2);
+        assert_eq!(estimate.split_mode, Some("layer"));
+        assert_eq!(estimate.confidence, Confidence::Extrapolated);
+        // Equal GPUs under layer split are modeled at single-card bandwidth,
+        // not 2x: (1008 / 20) * 0.55 ≈ 27.7 tok/s.
+        assert!((estimate.tokens_per_sec - 27.72).abs() < 1.0);
+        assert!((estimate.bandwidth_gbps - 1008.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn speed_multi_gpu_utilizes_all_gpu_vram() {
+        let hw = HardwareCtx {
+            gpus: vec![
+                gpu("NVIDIA GeForce RTX 4090", 20_000),
+                gpu("NVIDIA GeForce RTX 4090", 20_000),
+            ],
+            ram_bandwidth_gbps: RAM_BANDWIDTH_GBPS_DEFAULT,
+            split_mode: SpeedSplitMode::Layer,
+        };
+        // 20 GB exceeds one card's ~17.6 GB usable budget but fits both.
+        let estimate = estimate_speed(20_000_000_000, &hw);
+        assert_eq!(estimate.mode, SpeedMode::FullGpu);
+        assert_eq!(estimate.gpu_count, 2);
+    }
+
+    #[test]
+    fn speed_heterogeneous_gpus_weight_bandwidth_by_assigned_share() {
+        let hw = HardwareCtx {
+            gpus: vec![
+                gpu("NVIDIA GeForce RTX 4090", 20_000),
+                gpu("NVIDIA GeForce RTX 3060", 10_000),
+            ],
+            ram_bandwidth_gbps: RAM_BANDWIDTH_GBPS_DEFAULT,
+            split_mode: SpeedSplitMode::Layer,
+        };
+        let estimate = estimate_speed(10_000_000_000, &hw);
+        assert_eq!(estimate.mode, SpeedMode::FullGpu);
+        // Weights: 18 GB usable / 9 GB usable = 2/3 and 1/3.
+        let expected = 1.0 / ((2.0 / 3.0) / 1008.0 + (1.0 / 3.0) / 360.0);
+        assert!((estimate.bandwidth_gbps - expected).abs() < 1.0);
+    }
+
+    #[test]
+    fn speed_row_split_scales_sublinearly() {
+        let hw = HardwareCtx {
+            gpus: vec![
+                gpu("NVIDIA GeForce RTX 4090", 20_000),
+                gpu("NVIDIA GeForce RTX 4090", 20_000),
+            ],
+            ram_bandwidth_gbps: RAM_BANDWIDTH_GBPS_DEFAULT,
+            split_mode: SpeedSplitMode::Row,
+        };
+        let estimate = estimate_speed(20_000_000_000, &hw);
+        assert_eq!(estimate.mode, SpeedMode::FullGpu);
+        assert_eq!(estimate.split_mode, Some("row"));
+        // 1008 * 2 * 0.8 = 1612.8 GB/s effective.
+        assert!((estimate.bandwidth_gbps - 1612.8).abs() < 0.1);
+        let layer = estimate_speed(
+            20_000_000_000,
+            &HardwareCtx {
+                split_mode: SpeedSplitMode::Layer,
+                ..hw
+            },
+        );
+        assert!(estimate.tokens_per_sec > layer.tokens_per_sec);
     }
 
     #[test]
@@ -547,6 +770,7 @@ mod tests {
         let hw = HardwareCtx {
             gpus: vec![],
             ram_bandwidth_gbps: RAM_BANDWIDTH_GBPS_DEFAULT,
+            split_mode: SpeedSplitMode::default(),
         };
         let estimate = estimate_speed(8_000_000_000, &hw);
         assert_eq!(estimate.mode, SpeedMode::CpuOnly);

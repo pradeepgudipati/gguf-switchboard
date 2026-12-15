@@ -22,12 +22,69 @@ pub struct GpuDeviceInfo {
     pub temperature_c: u32,
 }
 
-/// Free VRAM on the first GPU in megabytes, if queryable.
+/// Per-GPU memory budget after a reserve and/or usable fraction is applied.
+/// GPUs with no usable memory are dropped from the returned list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GpuBudget {
+    pub index: usize,
+    pub name: String,
+    pub total_mb: u64,
+    pub free_mb: u64,
+    pub usable_mb: u64,
+}
+
+/// Free VRAM across all NVIDIA GPUs in megabytes, if queryable.
 pub fn free_vram_mb() -> Option<u64> {
     free_vram_mb_from_nvidia_smi().or_else(|| {
         debug!("nvidia-smi free VRAM unavailable; caller should fall back to vram_gb");
         None
     })
+}
+
+/// Apply a fixed per-card reserve (MiB) to each GPU and keep only cards with
+/// a positive usable budget. This is the shared multi-GPU budgeting rule for
+/// the fit planner, auto_ngl, and speed scoring.
+pub fn usable_gpu_budgets(gpus: &[GpuDeviceInfo], reserve_mb: u64) -> Vec<GpuBudget> {
+    gpus.iter()
+        .filter_map(|gpu| {
+            let available = available_mb(gpu);
+            let usable_mb = available.saturating_sub(reserve_mb);
+            (usable_mb > 0).then(|| GpuBudget {
+                index: gpu.index,
+                name: gpu.name.clone(),
+                total_mb: gpu.total_mb,
+                free_mb: available,
+                usable_mb,
+            })
+        })
+        .collect()
+}
+
+/// Apply a fraction (for example 0.9 for speed estimates) to each GPU's
+/// available memory independently, keeping only cards with positive usable
+/// memory.
+pub fn usable_gpu_budgets_fraction(gpus: &[GpuDeviceInfo], fraction: f64) -> Vec<GpuBudget> {
+    gpus.iter()
+        .filter_map(|gpu| {
+            let available = available_mb(gpu);
+            let usable_mb = (available as f64 * fraction).floor() as u64;
+            (usable_mb > 0).then(|| GpuBudget {
+                index: gpu.index,
+                name: gpu.name.clone(),
+                total_mb: gpu.total_mb,
+                free_mb: available,
+                usable_mb,
+            })
+        })
+        .collect()
+}
+
+fn available_mb(gpu: &GpuDeviceInfo) -> u64 {
+    if gpu.total_mb > 0 {
+        gpu.free_mb.min(gpu.total_mb)
+    } else {
+        gpu.free_mb
+    }
 }
 
 /// Total VRAM across all NVIDIA GPUs in megabytes, if queryable.
@@ -93,9 +150,13 @@ fn parse_nvidia_smi_all_gpus(stdout: &str) -> Option<Vec<GpuDeviceInfo>> {
         if parts.len() < 5 {
             continue;
         }
-        let index = parts[0].parse::<usize>().ok()?;
+        let Some(index) = parts[0].parse::<usize>().ok() else {
+            continue;
+        };
         let name = parts[1].to_string();
-        let total_mb = parse_csv_u64(parts[2])?;
+        let Some(total_mb) = parse_csv_u64(parts[2]) else {
+            continue;
+        };
         let used_mb = parse_csv_u64(parts[4]).unwrap_or(0);
         // `[N/A]` free memory must not read as a full card.
         let free_mb = parse_csv_u64(parts[3]).unwrap_or_else(|| total_mb.saturating_sub(used_mb));
@@ -145,18 +206,29 @@ fn free_vram_mb_from_nvidia_smi() -> Option<u64> {
     parse_nvidia_smi_free_mb(&String::from_utf8_lossy(&output.stdout))
 }
 
-/// Parse `nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits` stdout.
-/// Uses the first GPU line only.
+/// Parse `nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits` stdout,
+/// summing every valid GPU row.
 pub fn parse_nvidia_smi_free_mb(stdout: &str) -> Option<u64> {
-    let line = stdout.lines().map(str::trim).find(|l| !l.is_empty())?;
-    // Tolerate trailing units if a driver variant includes them.
-    let token = line.split_whitespace().next()?;
-    token.parse::<u64>().ok().filter(|&n| n > 0).or_else(|| {
-        // Some outputs are "12345 MiB"
-        line.split_whitespace()
+    let mut total = 0_u64;
+    let mut found = false;
+    for line in stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    {
+        // Tolerate trailing units if a driver variant includes them.
+        let Some(value) = line
+            .split_whitespace()
             .next()
-            .and_then(|t| t.parse::<u64>().ok())
-    })
+            .and_then(|token| token.parse::<u64>().ok())
+            .filter(|value| *value > 0)
+        else {
+            continue;
+        };
+        total = total.checked_add(value)?;
+        found = true;
+    }
+    found.then_some(total)
 }
 
 /// Parse total VRAM rows from `nvidia-smi`, summing all valid GPUs.
@@ -212,8 +284,64 @@ mod tests {
     }
 
     #[test]
-    fn parse_nvidia_smi_multi_gpu_uses_first() {
-        assert_eq!(parse_nvidia_smi_free_mb("4096\n2048\n"), Some(4096));
+    fn parse_nvidia_smi_multi_gpu_sums_all() {
+        assert_eq!(parse_nvidia_smi_free_mb("4096\n2048\n"), Some(6144));
+        assert_eq!(
+            parse_nvidia_smi_free_mb("4096 MiB\nbad\n[Not Supported]\n512\n"),
+            Some(4608)
+        );
+    }
+
+    #[test]
+    fn usable_gpu_budgets_apply_reserve_per_card_and_skip_empty_cards() {
+        let gpus = vec![
+            GpuDeviceInfo {
+                index: 0,
+                name: "RTX 4090".to_string(),
+                total_mb: 24564,
+                free_mb: 22000,
+                used_mb: 2564,
+                ..Default::default()
+            },
+            GpuDeviceInfo {
+                index: 1,
+                name: "RTX 4090".to_string(),
+                total_mb: 24564,
+                free_mb: 1024,
+                used_mb: 23540,
+                ..Default::default()
+            },
+        ];
+
+        let budgets = usable_gpu_budgets(&gpus, 2048);
+        assert_eq!(budgets.len(), 1);
+        assert_eq!(budgets[0].index, 0);
+        assert_eq!(budgets[0].usable_mb, 19952);
+    }
+
+    #[test]
+    fn usable_gpu_budgets_fraction_is_per_card() {
+        let gpus = vec![
+            GpuDeviceInfo {
+                index: 0,
+                name: "A".to_string(),
+                total_mb: 20000,
+                free_mb: 20000,
+                ..Default::default()
+            },
+            GpuDeviceInfo {
+                index: 1,
+                name: "B".to_string(),
+                total_mb: 8000,
+                free_mb: 8000,
+                ..Default::default()
+            },
+        ];
+
+        let budgets = usable_gpu_budgets_fraction(&gpus, 0.9);
+        assert_eq!(budgets.len(), 2);
+        assert_eq!(budgets[0].usable_mb, 18000);
+        assert_eq!(budgets[1].usable_mb, 7200);
     }
 
     #[test]
@@ -287,6 +415,10 @@ mod tests {
         let stdout = "bad line\n0, RTX 4090, 24564, 22000, 2564\n";
         let gpus = parse_nvidia_smi_all_gpus(stdout).unwrap();
         assert_eq!(gpus.len(), 1);
+        let stdout = "x, RTX 4090, 24564, 22000, 2564\n1, RTX 3060, 12288, 10000, 2288\n";
+        let gpus = parse_nvidia_smi_all_gpus(stdout).unwrap();
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(gpus[0].index, 1);
     }
 }
 

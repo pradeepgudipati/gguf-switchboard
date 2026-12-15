@@ -386,7 +386,7 @@ REPO                                               | FILES |     SIZE | FIT | CO
 bartowski/Qwen3.5-9B-GGUF                          |    24 |  9421 MB | 100 | 32768 tok  | qwen3 | Q4_K_M ~127tok/s | Q5_K_M ~91tok/s/~98.9% | Q6_K ~99.6%  | Q2_K,Q3_K_M,Q4_K_M,Q5_K_M,Q6_K,Q8_0
 unsloth/Muse-Glimmer-30B-GGUF                      |    20 | 27855 MB | 100 | 131072 tok | muse-  | IQ2_XXS ~52tok/s | Q5_K_XL ~25tok/s/~98.6%| Q8_0 ~99.9%  | IQ2_XXS,IQ2_XS,IQ2_M,Q2_K_XL,...
                                                      glimmer
-FIT: 0-100 memory-fit score (100 = comfortable headroom; 0 = does not fit RAM+VRAM). SPEED/PRECISION: the quant that maximizes each — tok/s from a memory-bandwidth model (verify against `llama-bench` on your machine), quality % from published per-quant perplexity measurements ("~" = extrapolated, not directly measured for this architecture). BALANCED: the quant with the best average of speed and quality, both normalized to this model's own quant options — a middle ground when you don't want either extreme. See docs/QUANT_SCORING.md for methodology and sources; override RAM bandwidth with --ram-bandwidth-gbps if you've measured your own.
+FIT: 0-100 memory-fit score for RAM+all GPU VRAM combined (100 = comfortable headroom; 0 = does not fit). MODE: placement of the fastest fitting quant — GPU, GPU+CPU, or CPU — using all usable GPU VRAM. SPEED/PRECISION: the quant that maximizes each — tok/s from a memory-bandwidth model (verify against `llama-bench` on your machine), quality % from published per-quant perplexity measurements ("~" = extrapolated, not directly measured for this architecture). BALANCED: the quant with the best average of speed and quality, both normalized to this model's own quant options — a middle ground when you don't want either extreme. See docs/QUANT_SCORING.md for methodology and sources; override RAM bandwidth with --ram-bandwidth-gbps if you've measured your own.
 Try: ggs models pull bartowski/Qwen3.5-9B-GGUF --quant Q4_K_M   (fastest, ~127 tok/s est.)
      ggs models pull bartowski/Qwen3.5-9B-GGUF --quant Q5_K_M   (balanced, ~91 tok/s / ~98.9% quality est.)
      ggs models pull bartowski/Qwen3.5-9B-GGUF --quant Q6_K   (least precision loss, ~99.6% quality est.)
@@ -394,7 +394,8 @@ Try: ggs models pull bartowski/Qwen3.5-9B-GGUF --quant Q4_K_M   (fastest, ~127 t
 
 | Column | Description |
 |--------|-------------|
-| `FIT` | 0–100 memory-fit score (100 = comfortable headroom, 0 = doesn't fit) |
+| `FIT` | 0–100 memory-fit score for combined RAM + all GPU VRAM (100 = comfortable headroom, 0 = doesn't fit) |
+| `MODE` | Placement of the fastest fitting quant: `GPU`, `GPU+CPU`, or `CPU` |
 | `SPEED` | Fastest quant with estimated tok/s |
 | `BALANCED` | Quant at the size midpoint of fitting options (speed/precision trade-off) |
 | `PRECISION` | Least-lossy quant with quality score (% of fp16 quality retained) |
@@ -504,7 +505,7 @@ priority = false
 | `startup_timeout` | Seconds to wait for a backend to become healthy |
 | `idle_timeout` | Seconds of inactivity before the priority model loads |
 | `default_backend` | Fallback backend engine name |
-| `vram_gb` | Optional override of GPU capacity in GB. Unset: the sum of all GPUs reported by `nvidia-smi`, or 12 with a warning when none can be queried. A value also caps what the fit planner may use (for vLLM, never below half of the physical VRAM; a pinned `gpu_memory_utilization` is used as written) |
+| `vram_gb` | Optional override of GPU capacity in GB. Unset: the sum of all GPUs reported by `nvidia-smi`, or 12 with a warning when none can be queried. A value caps aggregate fit planning and is distributed across per-GPU budgets (for vLLM, never below half of the physical VRAM; a pinned `gpu_memory_utilization` is used as written) |
 | `auto_ngl` | When `true`, pick `-ngl` at load from free VRAM + GGUF size (default: `false`) |
 | `models_file` | Path to model registry (`models.toml` or `models.json`) |
 | `models.<id>.backend` | Engine type (`llama.cpp` or `vllm`) |
@@ -555,7 +556,7 @@ context_fallback_min = 8192
 
 When `auto_ngl = true` in `config.toml`, each model load picks `-ngl` from:
 
-1. Free VRAM via `nvidia-smi` (first GPU), or `vram_gb * 1024` if unavailable (macOS/Metal has no live probe yet)
+1. Free VRAM summed across all GPUs via `nvidia-smi`, or `vram_gb * 1024` if unavailable (macOS/Metal has no live probe yet)
 2. ~80% of that as usable VRAM (KV/overhead reserve)
 3. GGUF file size and `block_count` from the GGUF header
 
@@ -577,8 +578,8 @@ A hardware-aware preflight planner, on by default, that inspects GPU topology, f
 # config.toml
 [fit]
 enabled = true           # default; false turns sizing and reduction off
-vram_reserve_mb = 2048   # safety headroom subtracted from free VRAM (MB)
-multi_gpu = "auto"       # "auto" detects GPUs and computes tensor-split from free VRAM
+vram_reserve_mb = 2048   # safety headroom subtracted per GPU from free VRAM (MB)
+multi_gpu = "auto"       # "auto" detects GPUs and computes tensor-split from post-reserve per-GPU free VRAM
 split_mode = "layer"     # "layer" (recommended), "row", or "none"
 max_attempts = 5         # maximum load attempts before giving up
 cache_profiles = true    # persist successful profiles to model-profiles.json
@@ -587,8 +588,8 @@ cache_profiles = true    # persist successful profiles to model-profiles.json
 | Field | Description |
 |-------|-------------|
 | `fit.enabled` | When `true`, the planner runs before every model load to produce safe launch params. Default `true`. |
-| `fit.vram_reserve_mb` | MB of free VRAM reserved for KV cache and overhead. Default `2048`. |
-| `fit.multi_gpu` | Multi-GPU strategy: `"auto"` detects GPUs and computes tensor-split from free VRAM. Default `"auto"`. |
+| `fit.vram_reserve_mb` | MB of free VRAM reserved per GPU for KV cache and overhead. Default `2048`. Cards whose free VRAM is at or below the reserve are excluded from budgets/splits. |
+| `fit.multi_gpu` | Multi-GPU strategy: `"auto"` detects GPUs and computes tensor-split from each GPU's post-reserve usable VRAM (zero-budget cards get weight `0`). Default `"auto"`. |
 | `fit.split_mode` | GPU split mode for multi-GPU: `"layer"` (recommended), `"row"`, or `"none"`. Default `"layer"`. |
 | `fit.max_attempts` | Maximum fallback ladder attempts before giving up. Default `5`. |
 | `fit.cache_profiles` | When `true`, successful load profiles are persisted to `/var/lib/gguf-switchboard/model-profiles.json` so subsequent loads skip the fallback ladder entirely. Default `true`. |

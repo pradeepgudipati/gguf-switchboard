@@ -161,11 +161,18 @@ pub fn suggest_ngl(input: AutoNglInput) -> u32 {
     ngl
 }
 
-/// Resolve free VRAM: live nvidia-smi (never above an operator's `vram_gb`),
-/// else `vram_gb * 1024`.
+/// Resolve free VRAM: live nvidia-smi summed across all GPUs (never above an
+/// operator's `vram_gb`), else `vram_gb * 1024`.
 pub fn resolve_free_vram_mb(vram_gb: u32, vram_override: Option<u32>) -> u64 {
-    let free = crate::gpu::free_vram_mb()
-        .unwrap_or_else(|| u64::from(vram_gb.max(1)).saturating_mul(1024));
+    resolve_free_vram_mb_from(crate::gpu::free_vram_mb(), vram_gb, vram_override)
+}
+
+fn resolve_free_vram_mb_from(
+    probed_free_mb: Option<u64>,
+    vram_gb: u32,
+    vram_override: Option<u32>,
+) -> u64 {
+    let free = probed_free_mb.unwrap_or_else(|| u64::from(vram_gb.max(1)).saturating_mul(1024));
     capped_free_mb(free, vram_override)
 }
 
@@ -322,10 +329,22 @@ mod tests {
 
 #[cfg(test)]
 mod override_cap_tests {
+    use super::*;
+
     #[test]
     fn vram_override_caps_free_memory() {
-        assert_eq!(super::capped_free_mb(24000, Some(8)), 8192);
-        assert_eq!(super::capped_free_mb(4000, Some(8)), 4000);
-        assert_eq!(super::capped_free_mb(24000, None), 24000);
+        assert_eq!(capped_free_mb(24000, Some(8)), 8192);
+        assert_eq!(capped_free_mb(4000, Some(8)), 4000);
+        assert_eq!(capped_free_mb(24000, None), 24000);
+    }
+
+    #[test]
+    fn auto_ngl_uses_free_memory_from_all_detected_gpus() {
+        assert_eq!(resolve_free_vram_mb_from(Some(48_000), 24, None), 48_000);
+        assert_eq!(
+            resolve_free_vram_mb_from(Some(48_000), 24, Some(32)),
+            32_768
+        );
+        assert_eq!(resolve_free_vram_mb_from(None, 12, None), 12_288);
     }
 }

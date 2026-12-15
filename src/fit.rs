@@ -93,6 +93,10 @@ pub struct HardwareSummary {
     pub free_vram_mb: u64,
     pub system_ram_mb: u64,
     pub hardware_fingerprint: String,
+    /// Operator-supplied aggregate VRAM cap in MB, when `vram_gb` was set.
+    /// Kept separately so per-GPU budgets can distribute the cap without
+    /// rewriting the physical `gpus` telemetry.
+    pub vram_override_mb: Option<u64>,
 }
 
 impl HardwareSummary {
@@ -127,6 +131,7 @@ impl HardwareSummary {
             free_vram_mb,
             system_ram_mb,
             hardware_fingerprint,
+            vram_override_mb: None,
         }
     }
 
@@ -144,12 +149,112 @@ impl HardwareSummary {
         let used_mb = self.total_vram_mb.saturating_sub(self.free_vram_mb);
         self.total_vram_mb = u64::from(gb) * 1024;
         self.free_vram_mb = self.total_vram_mb.saturating_sub(used_mb);
+        self.vram_override_mb = Some(self.total_vram_mb);
         self.hardware_fingerprint = compute_hardware_fingerprint(&self.gpus, self.total_vram_mb);
     }
 
-    /// Usable VRAM budget after subtracting the safety reserve.
+    /// Per-GPU usable MB in the same order as `self.gpus`, after applying the
+    /// reserve to each card and distributing any `vram_gb` override cap
+    /// proportionally to each card's currently available memory.
+    pub fn usable_gpu_mb_per_gpu(&self, reserve_mb: u32) -> Vec<u64> {
+        if self.gpus.is_empty() {
+            return Vec::new();
+        }
+        let physical_free: Vec<u64> = self
+            .gpus
+            .iter()
+            .map(|gpu| {
+                if gpu.total_mb > 0 {
+                    gpu.free_mb.min(gpu.total_mb)
+                } else {
+                    gpu.free_mb
+                }
+            })
+            .collect();
+        let physical_free_sum: u64 = physical_free.iter().copied().sum();
+        let allowed_free = match self.vram_override_mb {
+            Some(cap) => {
+                let used_mb: u64 = self
+                    .gpus
+                    .iter()
+                    .map(|gpu| gpu.used_mb.min(gpu.total_mb))
+                    .sum();
+                physical_free_sum.min(cap.saturating_sub(used_mb))
+            }
+            None => physical_free_sum,
+        };
+        let reserve = u64::from(reserve_mb);
+        physical_free
+            .into_iter()
+            .map(|available| {
+                let capped = if self.vram_override_mb.is_some() && physical_free_sum > 0 {
+                    let scaled = u128::from(available) * u128::from(allowed_free)
+                        / u128::from(physical_free_sum);
+                    u64::try_from(scaled).unwrap_or(u64::MAX)
+                } else {
+                    available
+                };
+                capped.saturating_sub(reserve)
+            })
+            .collect()
+    }
+
+    /// Per-GPU usable budgets, dropping cards with no usable memory.
+    pub fn usable_gpu_budgets(&self, reserve_mb: u32) -> Vec<crate::gpu::GpuBudget> {
+        if self.gpus.is_empty() {
+            let usable = self.free_vram_mb.saturating_sub(u64::from(reserve_mb));
+            if usable == 0 {
+                return Vec::new();
+            }
+            return vec![crate::gpu::GpuBudget {
+                index: 0,
+                name: "VRAM".to_string(),
+                total_mb: self.total_vram_mb,
+                free_mb: self.free_vram_mb,
+                usable_mb: usable,
+            }];
+        }
+        let per_gpu = self.usable_gpu_mb_per_gpu(reserve_mb);
+        self.gpus
+            .iter()
+            .zip(per_gpu)
+            .filter(|(_, usable)| *usable > 0)
+            .map(|(gpu, usable)| crate::gpu::GpuBudget {
+                index: gpu.index,
+                name: gpu.name.clone(),
+                total_mb: gpu.total_mb,
+                free_mb: if gpu.total_mb > 0 {
+                    gpu.free_mb.min(gpu.total_mb)
+                } else {
+                    gpu.free_mb
+                },
+                usable_mb: usable,
+            })
+            .collect()
+    }
+
+    /// Usable VRAM budget after subtracting the safety reserve from each card.
     pub fn usable_vram_mb(&self, reserve_mb: u32) -> u64 {
-        self.free_vram_mb.saturating_sub(u64::from(reserve_mb))
+        if self.gpus.is_empty() {
+            return self.free_vram_mb.saturating_sub(u64::from(reserve_mb));
+        }
+        self.usable_gpu_mb_per_gpu(reserve_mb).into_iter().sum()
+    }
+
+    /// Capacity usable by an equal-shard GPU backend (vLLM tensor parallel):
+    /// every card gets an equal share, so the smallest card bounds the total.
+    /// With a `vram_gb` cap, the cap also bounds the total.
+    pub fn gpu_resident_capacity_mb(&self) -> u64 {
+        if self.gpus.is_empty() {
+            return self.total_vram_mb;
+        }
+        let min_card = self.gpus.iter().map(|gpu| gpu.total_mb).min().unwrap_or(0);
+        let equal_shard = min_card.saturating_mul(self.gpus.len() as u64);
+        let physical_sum: u64 = self.gpus.iter().map(|gpu| gpu.total_mb).sum();
+        match self.vram_override_mb {
+            Some(cap) => equal_shard.min(cap),
+            None => equal_shard.min(physical_sum),
+        }
     }
 
     /// True when there is no GPU of any kind (and no `vram_gb` saying otherwise).
@@ -583,10 +688,6 @@ const CONTEXT_STEP: u64 = 4096;
 /// Ceiling for auto-sized context when the GGUF states no maximum.
 const UNKNOWN_CONTEXT_CAP: u32 = 131_072;
 
-fn total_reserve_mb(hw: &HardwareSummary, config: &FitConfig) -> u32 {
-    config.vram_reserve_mb * hw.gpus.len().max(1) as u32
-}
-
 fn minimum_context(model: &ModelSummary, config: &FitConfig) -> u32 {
     config
         .context_minimum()
@@ -616,7 +717,7 @@ fn planned_load(
     model: &ModelSummary,
     config: &FitConfig,
 ) -> (u32, u32, bool) {
-    let usable = hw.usable_vram_mb(total_reserve_mb(hw, config));
+    let usable = hw.usable_vram_mb(config.vram_reserve_mb);
     let weights_fit = model.file_size_mb <= usable;
     // MTP never costs GPU layers: drop it before offloading more to CPU.
     let mtp = model.mtp && model.file_size_mb + MTP_RESERVE_MB <= usable;
@@ -660,6 +761,44 @@ fn estimated_need_mb(model: &ModelSummary, context: u32, q8: bool, mtp: bool) ->
     Some(model.file_size_mb + kv + if mtp { MTP_RESERVE_MB } else { 0 })
 }
 
+/// Verify that a plan's memory need can be distributed across the per-GPU
+/// usable budgets according to the chosen tensor split.
+fn tensor_split_fits(
+    hardware: &HardwareSummary,
+    reserve_mb: u32,
+    split: &Option<Vec<f64>>,
+    need_mb: u64,
+) -> bool {
+    let per_gpu = hardware.usable_gpu_mb_per_gpu(reserve_mb);
+    if per_gpu.is_empty() {
+        // Fall back to the single aggregate pool for synthetic/no-GPU hosts.
+        return need_mb <= hardware.usable_vram_mb(reserve_mb);
+    }
+    let total_usable: u64 = per_gpu.iter().copied().sum();
+    if need_mb > total_usable {
+        return false;
+    }
+    if per_gpu.len() == 1 {
+        return need_mb <= per_gpu[0];
+    }
+    let weights: Vec<f64> = match split {
+        Some(split) if split.len() == per_gpu.len() => split.clone(),
+        _ => per_gpu.iter().map(|&usable| usable as f64).collect(),
+    };
+    let weight_sum: f64 = weights.iter().sum();
+    if weight_sum <= 0.0 {
+        return false;
+    }
+    per_gpu.iter().zip(weights).all(|(&usable, weight)| {
+        if usable == 0 {
+            weight <= f64::EPSILON
+        } else {
+            let share = need_mb as f64 * (weight / weight_sum);
+            share <= usable as f64 + 1.0
+        }
+    })
+}
+
 /// Planned launch plus three reduction levels for non-pooling models.
 fn build_level_ladder(
     hardware: &HardwareSummary,
@@ -668,7 +807,7 @@ fn build_level_ladder(
 ) -> Vec<FitPlan> {
     let (planned, ngl, mtp) = planned_load(hardware, model, config);
     let floor = minimum_context(model, config);
-    let usable = hardware.usable_vram_mb(total_reserve_mb(hardware, config));
+    let usable = hardware.usable_vram_mb(config.vram_reserve_mb);
     let (split_mode, tensor_split) = compute_gpu_split(hardware, config, ngl);
 
     // Level 3 also moves layers to CPU, but only when the weights do not fit.
@@ -705,8 +844,10 @@ fn build_level_ladder(
         // Skip a level that cannot possibly fit; the last one is always tried.
         let too_big = !model.ngl_pinned
             && ngl >= model.block_count.unwrap_or(u32::MAX).min(999)
-            && estimated_need_mb(model, context_size, kv.is_some(), mtp)
-                .is_some_and(|need| need > hardware.free_vram_mb);
+            && estimated_need_mb(model, context_size, kv.is_some(), mtp).is_some_and(|need| {
+                need > usable
+                    || !tensor_split_fits(hardware, config.vram_reserve_mb, &tensor_split, need)
+            });
         let repeats_previous = plans.last().is_some_and(|p: &FitPlan| {
             p.context_size == context_size && p.ngl == ngl && p.cache_type_k == kv && p.mtp == mtp
         });
@@ -866,7 +1007,7 @@ pub fn hardware_can_possibly_serve(
             .total_vram_mb
             .saturating_add(hardware.system_ram_mb)
     } else {
-        hardware.total_vram_mb
+        hardware.gpu_resident_capacity_mb()
     };
     required_mb <= capacity_mb
 }
@@ -991,32 +1132,43 @@ fn build_vllm_fallback_ladder(
     config: &FitConfig,
 ) -> Vec<VllmFitPlan> {
     let max_attempts = config.max_attempts.max(1) as usize;
-    let usable = hardware.usable_vram_mb(config.vram_reserve_mb);
+    let per_gpu_usable = hardware.usable_gpu_mb_per_gpu(config.vram_reserve_mb);
+    let usable: u64 = if hardware.gpus.is_empty() {
+        hardware.usable_vram_mb(config.vram_reserve_mb)
+    } else {
+        per_gpu_usable.iter().copied().sum()
+    };
+    let budgets = hardware.usable_gpu_budgets(config.vram_reserve_mb);
 
-    // Tensor parallel size: shard across all GPUs when the model doesn't fit
-    // on a single one; otherwise 1. Left as a heuristic — vLLM additionally
-    // requires attention-head counts to divide evenly by this, which we
-    // can't verify without the model's config.json at plan time.
+    // Tensor parallel size: shard across the smallest prefix of usable GPUs
+    // whose equal weight shard fits every participating card. Left as a
+    // heuristic — vLLM additionally requires attention-head counts to divide
+    // evenly by this, which we can't verify without the model's config.json
+    // at plan time.
     let tensor_parallel_size = pinned_tensor_parallel_size.unwrap_or_else(|| {
-        if hardware.gpus.len() <= 1 || model_size_mb == 0 {
+        if budgets.len() <= 1 || model_size_mb == 0 {
             1
         } else {
-            let per_gpu_usable = usable / hardware.gpus.len().max(1) as u64;
-            if model_size_mb <= per_gpu_usable.max(1) {
-                1
-            } else {
-                hardware.gpus.len() as u32
+            let mut chosen = budgets.len() as u32;
+            for count in 1..=budgets.len() {
+                let shard_mb = model_size_mb.div_ceil(count as u64);
+                if budgets[..count]
+                    .iter()
+                    .all(|budget| budget.usable_mb >= shard_mb)
+                {
+                    chosen = count as u32;
+                    break;
+                }
             }
+            chosen
         }
     });
 
-    // Initial GPU memory utilization: the fraction of *total* VRAM vLLM may
-    // claim. Derived from how much is actually free right now, minus the
-    // configured reserve, expressed as a fraction of total — capped to a
-    // sane [0.5, 0.95] band so we neither starve vLLM nor overcommit.
-    // vLLM applies the fraction to each physical card, so the denominator is
-    // the physical sum, not a `vram_gb`-overridden total. The 0.5 floor limits
-    // how low such a cap can go: below half the physical VRAM it has no effect.
+    // Initial GPU memory utilization: vLLM applies this fraction to each
+    // physical card, so using the aggregate free/total ratio can overcommit a
+    // busier card. Take the minimum per-card free-after-reserve ratio instead,
+    // still capped to a [0.5, 0.95] band as documented.
+    // The denominator is the physical sum, not a `vram_gb`-overridden total.
     let physical_mb = if hardware.gpus.is_empty() {
         hardware.total_vram_mb
     } else {
@@ -1033,8 +1185,23 @@ fn build_vllm_fallback_ladder(
     let gpu_memory_utilization = pinned_gpu_memory_utilization.unwrap_or_else(|| {
         if physical_mb == 0 {
             0.9
-        } else {
+        } else if hardware.gpus.is_empty() {
             (usable as f32 / physical_mb as f32).clamp(0.5, 0.95)
+        } else {
+            let per_card_min = hardware
+                .gpus
+                .iter()
+                .zip(per_gpu_usable.iter())
+                .map(|(gpu, usable)| {
+                    if gpu.total_mb == 0 {
+                        0.0
+                    } else {
+                        *usable as f32 / gpu.total_mb as f32
+                    }
+                })
+                .fold(1.0_f32, f32::min);
+            let aggregate = usable as f32 / physical_mb as f32;
+            aggregate.min(per_card_min).clamp(0.5, 0.95)
         }
     });
 
@@ -1419,22 +1586,19 @@ fn compute_gpu_split(
 
     let split_mode = Some(config.split_mode.clone());
 
-    // Compute tensor-split proportional to free VRAM.
-    let min_free = hardware
-        .gpus
-        .iter()
-        .map(|g| g.free_mb)
-        .min()
-        .filter(|&m| m > 0);
-    let tensor_split = min_free.map(|min_free| {
-        hardware
-            .gpus
+    // Compute tensor-split proportional to each card's post-reserve usable
+    // budget. Cards with no usable memory get 0.0 so they are not assigned
+    // layers; keep the vector length aligned with the visible GPU list.
+    let per_gpu = hardware.usable_gpu_mb_per_gpu(config.vram_reserve_mb);
+    let min_usable = per_gpu.iter().copied().filter(|&usable| usable > 0).min();
+    let tensor_split = min_usable.map(|min_usable| {
+        per_gpu
             .iter()
-            .map(|g| {
-                if min_free == 0 {
-                    1.0
+            .map(|&usable| {
+                if usable == 0 {
+                    0.0
                 } else {
-                    let ratio = g.free_mb as f64 / min_free as f64;
+                    let ratio = usable as f64 / min_usable as f64;
                     (ratio * 10.0).round() / 10.0 // one decimal place
                 }
             })
@@ -1511,6 +1675,7 @@ mod tests {
             free_vram_mb: 22000,
             system_ram_mb: 128_000,
             hardware_fingerprint: "1xRTX4090-24564".to_string(),
+            vram_override_mb: None,
         }
     }
 
@@ -1531,6 +1696,7 @@ mod tests {
             free_vram_mb: 44000,
             system_ram_mb: 128_000,
             hardware_fingerprint: "2xRTX4090-49128".to_string(),
+            vram_override_mb: None,
         }
     }
 
@@ -1542,12 +1708,16 @@ mod tests {
         assert_eq!(hw.total_vram_mb, 16 * 1024);
         assert_eq!(hw.free_vram_mb, (16 * 1024u64).saturating_sub(used));
         assert!(hw.hardware_fingerprint.ends_with("-16384"));
+        // Per-card budgets also honour the cap (16 GiB / 2 cards minus used
+        // and reserve), so the split does not use the uncapped physical free.
+        let usable = hw.usable_vram_mb(FitConfig::default().vram_reserve_mb);
+        assert_eq!(usable, 7160);
     }
 
     #[test]
     fn vllm_utilization_is_a_fraction_of_physical_vram_under_override() {
         let mut hw = dual_gpu_hardware();
-        hw.apply_override(32);
+        hw.apply_override(40);
         let usable = hw.usable_vram_mb(FitConfig::default().vram_reserve_mb);
         let planner = VllmFitPlanner::new(&hw, 8000, 8192, None, None, &FitConfig::default());
         // vLLM applies the fraction to each physical card, so the claim over
@@ -1557,6 +1727,166 @@ mod tests {
             claimed_mb <= usable as f64 + 1.0,
             "claimed {claimed_mb} MB exceeds capped budget {usable} MB"
         );
+        // A tighter cap still cannot push gpu_memory_utilization below the
+        // documented half-physical floor.
+        let mut tight = dual_gpu_hardware();
+        tight.apply_override(32);
+        let tight_planner =
+            VllmFitPlanner::new(&tight, 8000, 8192, None, None, &FitConfig::default());
+        assert!((tight_planner.current_plan().gpu_memory_utilization - 0.5).abs() < 0.001);
+    }
+
+    #[test]
+    fn usable_vram_uses_per_card_reserve_and_skips_busy_gpu() {
+        let hw = HardwareSummary {
+            gpus: vec![
+                fake_gpu("RTX 4090", 24564, 22000),
+                GpuDeviceInfo {
+                    index: 1,
+                    name: "RTX 4090".to_string(),
+                    total_mb: 24564,
+                    free_mb: 1000,
+                    used_mb: 23564,
+                    ..Default::default()
+                },
+            ],
+            total_vram_mb: 49128,
+            free_vram_mb: 23000,
+            system_ram_mb: 128_000,
+            hardware_fingerprint: "2x4090-49128".to_string(),
+            vram_override_mb: None,
+        };
+        let cfg = FitConfig::default();
+        assert_eq!(hw.usable_vram_mb(cfg.vram_reserve_mb), 19952);
+        let budgets = hw.usable_gpu_budgets(cfg.vram_reserve_mb);
+        assert_eq!(budgets.len(), 1);
+        assert_eq!(budgets[0].index, 0);
+    }
+
+    #[test]
+    fn hetero_gpu_split_uses_post_reserve_budgets() {
+        let hw = HardwareSummary {
+            gpus: vec![
+                fake_gpu("RTX 4090", 24564, 22000),
+                GpuDeviceInfo {
+                    index: 1,
+                    name: "RTX 3060".to_string(),
+                    total_mb: 8192,
+                    free_mb: 7000,
+                    used_mb: 1192,
+                    ..Default::default()
+                },
+            ],
+            total_vram_mb: 32756,
+            free_vram_mb: 29000,
+            system_ram_mb: 128_000,
+            hardware_fingerprint: "1x4090+1x3060-32756".to_string(),
+            vram_override_mb: None,
+        };
+        let cfg = FitConfig {
+            multi_gpu: "auto".to_string(),
+            split_mode: "layer".to_string(),
+            ..FitConfig::default()
+        };
+        let planner = FitPlanner::new(hw, small_model(), cfg);
+        let ts = planner.current_plan().tensor_split.clone().unwrap();
+        // usable: 22000-2048=19952 and 7000-2048=4952 -> ~4.0 : 1.0
+        assert_eq!(ts, vec![4.0, 1.0]);
+    }
+
+    #[test]
+    fn zero_budget_gpu_gets_zero_split_weight() {
+        let hw = HardwareSummary {
+            gpus: vec![
+                fake_gpu("RTX 4090", 24564, 22000),
+                GpuDeviceInfo {
+                    index: 1,
+                    name: "RTX 4090".to_string(),
+                    total_mb: 24564,
+                    free_mb: 1024,
+                    used_mb: 23540,
+                    ..Default::default()
+                },
+            ],
+            total_vram_mb: 49128,
+            free_vram_mb: 23024,
+            system_ram_mb: 128_000,
+            hardware_fingerprint: "2x4090-49128".to_string(),
+            vram_override_mb: None,
+        };
+        let cfg = FitConfig {
+            multi_gpu: "auto".to_string(),
+            ..FitConfig::default()
+        };
+        let planner = FitPlanner::new(hw, small_model(), cfg);
+        let plan = planner.current_plan();
+        assert_eq!(plan.tensor_split, Some(vec![1.0, 0.0]));
+    }
+
+    #[test]
+    fn vllm_utilization_uses_tightest_card_ratio() {
+        let hw = HardwareSummary {
+            gpus: vec![
+                fake_gpu("RTX 4090", 24564, 22000),
+                GpuDeviceInfo {
+                    index: 1,
+                    name: "RTX 4090".to_string(),
+                    total_mb: 24564,
+                    free_mb: 18000,
+                    used_mb: 6564,
+                    ..Default::default()
+                },
+            ],
+            total_vram_mb: 49128,
+            free_vram_mb: 40000,
+            system_ram_mb: 128_000,
+            hardware_fingerprint: "2x4090-49128".to_string(),
+            vram_override_mb: None,
+        };
+        let cfg = FitConfig::default();
+        let planner = VllmFitPlanner::new(&hw, 8000, 8192, None, None, &cfg);
+        let plan = planner.current_plan();
+        let tight_card_ratio = (18000.0 - f64::from(cfg.vram_reserve_mb)) / 24564.0;
+        assert!(f64::from(plan.gpu_memory_utilization) <= tight_card_ratio + 0.001);
+        assert_eq!(plan.tensor_parallel_size, 1);
+    }
+
+    #[test]
+    fn vllm_tensor_parallel_chooses_smallest_fitting_prefix() {
+        let cfg = FitConfig::default();
+        let small_planner = VllmFitPlanner::new(&dual_gpu_hardware(), 8000, 8192, None, None, &cfg);
+        assert_eq!(small_planner.current_plan().tensor_parallel_size, 1);
+        let large_planner =
+            VllmFitPlanner::new(&dual_gpu_hardware(), 30000, 8192, None, None, &cfg);
+        assert_eq!(large_planner.current_plan().tensor_parallel_size, 2);
+    }
+
+    #[test]
+    fn vllm_hard_gate_uses_equal_shard_capacity() {
+        let hw = HardwareSummary {
+            gpus: vec![
+                fake_gpu("RTX 4090", 24576, 24576),
+                GpuDeviceInfo {
+                    index: 1,
+                    name: "RTX 3060".to_string(),
+                    total_mb: 8192,
+                    free_mb: 8192,
+                    used_mb: 0,
+                    ..Default::default()
+                },
+            ],
+            total_vram_mb: 32768,
+            free_vram_mb: 32768,
+            system_ram_mb: 65536,
+            hardware_fingerprint: "1x4090+1x3060-32768".to_string(),
+            vram_override_mb: None,
+        };
+        // 20 GB weights need ~22.9 GB with headroom: fits the 32 GB sum but
+        // not two equal tensor-parallel shards on the 8 GB card.
+        assert!(!hardware_can_possibly_serve(20_000, &hw, false));
+        assert!(hardware_can_possibly_serve(8_000, &hw, false));
+        // llama.cpp can offload layers to CPU/RAM and keeps the combined sum.
+        assert!(hardware_can_possibly_serve(20_000, &hw, true));
     }
 
     fn small_model() -> ModelSummary {
@@ -1625,6 +1955,7 @@ mod tests {
             free_vram_mb: per_gpu * gpus as u64,
             system_ram_mb: 128_000,
             hardware_fingerprint: format!("{gpus}x{per_gpu}"),
+            vram_override_mb: None,
         }
     }
 
@@ -1904,6 +2235,7 @@ mod tests {
             free_vram_mb: 4096,
             system_ram_mb: 16000,
             hardware_fingerprint: "1x1650-4096".to_string(),
+            vram_override_mb: None,
         };
         let model = embedding_model();
         let config = FitConfig::default();
@@ -1919,6 +2251,7 @@ mod tests {
             free_vram_mb: 8192,
             system_ram_mb: 32000,
             hardware_fingerprint: "1x3060-8192".to_string(),
+            vram_override_mb: None,
         };
         let planner = FitPlanner::new(hw_medium, model.clone(), config.clone());
         let plan = planner.current_plan();
@@ -1941,6 +2274,7 @@ mod tests {
             free_vram_mb: 12288,
             system_ram_mb: 32000,
             hardware_fingerprint: "1x3060-12288".to_string(),
+            vram_override_mb: None,
         };
         let model = ModelSummary {
             file_size_mb: 6144,
@@ -1964,6 +2298,7 @@ mod tests {
             free_vram_mb: 8192,
             system_ram_mb: 32000,
             hardware_fingerprint: "1xRTX-8192".to_string(),
+            vram_override_mb: None,
         };
         let model = ModelSummary {
             file_size_mb: 5000,
@@ -2025,6 +2360,7 @@ mod tests {
             free_vram_mb: 800,
             system_ram_mb: 8000,
             hardware_fingerprint: "1x730-1024".to_string(),
+            vram_override_mb: None,
         };
         let model = embedding_model();
         let config = FitConfig::default();
@@ -2110,6 +2446,7 @@ mod minor_fix_tests {
             free_vram_mb: total_mb,
             system_ram_mb: 65536,
             hardware_fingerprint: String::new(),
+            vram_override_mb: None,
         }
     }
 
@@ -2172,6 +2509,7 @@ mod cpu_only_tests {
             free_vram_mb: 0,
             system_ram_mb: ram_mb,
             hardware_fingerprint: "cpu-0mb".to_string(),
+            vram_override_mb: None,
         }
     }
 
