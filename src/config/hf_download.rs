@@ -116,27 +116,72 @@ async fn read_hf_token_from_file() -> Result<Option<String>, RuntimeError> {
     }
 }
 
+/// Parse the `next` URL from a Hugging Face `Link` response header.
+fn parse_next_link(header: &str) -> Option<String> {
+    header.split(',').find_map(|part| {
+        let part = part.trim();
+        let url = part.strip_prefix('<')?.split_once('>')?.0;
+        let is_next = part
+            .rsplit_once(';')
+            .is_some_and(|(_, rel)| rel.trim().replace('"', "") == "rel=next");
+        is_next.then(|| url.to_string())
+    })
+}
+
+async fn fetch_tree_recursive(
+    client: &reqwest::Client,
+    repo: &str,
+) -> Result<Vec<HfTreeEntry>, RuntimeError> {
+    let mut url = format!("{HF_MODELS_API}/{repo}/tree/main?recursive=true");
+    let mut entries = Vec::new();
+
+    loop {
+        let resp = client.get(&url).send().await.map_err(RuntimeError::from)?;
+
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(RuntimeError::ConfigError(format!(
+                "Repository not found: {repo}"
+            )));
+        }
+        if !resp.status().is_success() {
+            return Err(RuntimeError::ProxyError(format!(
+                "HF tree API failed for {repo}: HTTP {}",
+                resp.status()
+            )));
+        }
+
+        let next = resp
+            .headers()
+            .get(reqwest::header::LINK)
+            .and_then(|value| value.to_str().ok())
+            .and_then(parse_next_link);
+        let page: Vec<HfTreeEntry> = resp.json().await.map_err(RuntimeError::from)?;
+        entries.extend(page);
+
+        match next {
+            Some(next) => {
+                url = if next.starts_with('/') {
+                    format!("{HF_BASE_URL}{next}")
+                } else {
+                    next
+                };
+            }
+            None => break,
+        }
+    }
+
+    Ok(entries)
+}
+
 /// Fetch the file tree for a repo, returning only `.gguf` entries.
+///
+/// Recurses into nested directories (e.g. Unsloth's `UD-Q5_K_M/` quant
+/// folders) and follows HF tree pagination.
 pub async fn fetch_repo_tree(
     client: &reqwest::Client,
     repo: &str,
 ) -> Result<Vec<HfTreeEntry>, RuntimeError> {
-    let url = format!("{HF_MODELS_API}/{repo}/tree/main");
-    let resp = client.get(&url).send().await.map_err(RuntimeError::from)?;
-
-    if resp.status() == reqwest::StatusCode::NOT_FOUND {
-        return Err(RuntimeError::ConfigError(format!(
-            "Repository not found: {repo}"
-        )));
-    }
-    if !resp.status().is_success() {
-        return Err(RuntimeError::ProxyError(format!(
-            "HF tree API failed for {repo}: HTTP {}",
-            resp.status()
-        )));
-    }
-
-    let entries: Vec<HfTreeEntry> = resp.json().await.map_err(RuntimeError::from)?;
+    let entries = fetch_tree_recursive(client, repo).await?;
     Ok(entries
         .into_iter()
         .filter(|e| {
@@ -155,22 +200,7 @@ pub async fn fetch_repo_tree_all(
     client: &reqwest::Client,
     repo: &str,
 ) -> Result<Vec<HfTreeEntry>, RuntimeError> {
-    let url = format!("{HF_MODELS_API}/{repo}/tree/main");
-    let resp = client.get(&url).send().await.map_err(RuntimeError::from)?;
-
-    if resp.status() == reqwest::StatusCode::NOT_FOUND {
-        return Err(RuntimeError::ConfigError(format!(
-            "Repository not found: {repo}"
-        )));
-    }
-    if !resp.status().is_success() {
-        return Err(RuntimeError::ProxyError(format!(
-            "HF tree API failed for {repo}: HTTP {}",
-            resp.status()
-        )));
-    }
-
-    let entries: Vec<HfTreeEntry> = resp.json().await.map_err(RuntimeError::from)?;
+    let entries = fetch_tree_recursive(client, repo).await?;
     Ok(entries.into_iter().filter(|e| e.r#type == "file").collect())
 }
 
@@ -211,7 +241,14 @@ pub async fn download_file(
         ))
     })?;
 
-    let dest_path = dest_dir.join(filename);
+    // Repo paths may be nested (`UD-Q5_K_M/model.gguf`); downloads are
+    // flattened into `dest_dir` by basename so split shards stay siblings and
+    // the registry can refer to them by a single filename.
+    let basename = Path::new(filename)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(filename);
+    let dest_path = dest_dir.join(basename);
     download_url_to_path(client, &url, &dest_path).await?;
     Ok(dest_path)
 }
@@ -454,7 +491,20 @@ mod tests {
     use axum::http::{HeaderMap, StatusCode, header};
     use axum::routing::get;
 
-    use super::{aria2_args, download_url, download_url_to_path, verify_download};
+    use super::{aria2_args, download_url, download_url_to_path, parse_next_link, verify_download};
+
+    #[test]
+    fn parse_next_link_extracts_paginated_tree_url() {
+        let header = "<https://huggingface.co/api/models/org/repo/tree/main?recursive=true&cursor=abc>; rel=\"next\"";
+        assert_eq!(
+            parse_next_link(header).as_deref(),
+            Some("https://huggingface.co/api/models/org/repo/tree/main?recursive=true&cursor=abc")
+        );
+        assert_eq!(
+            parse_next_link("<https://example.test/prev>; rel=\"prev\""),
+            None
+        );
+    }
 
     #[test]
     fn download_url_uses_hugging_face_repository_route() {

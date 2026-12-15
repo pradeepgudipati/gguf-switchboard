@@ -236,6 +236,76 @@ pub struct ModelSummary {
     pub kv_bytes_per_token: Option<u64>,
 }
 
+/// Parse a llama.cpp split shard filename into `(prefix, index, total)`.
+fn parse_split_shard_name(name: &str) -> Option<(&str, usize, usize)> {
+    if name.len() <= 5 || !name[name.len() - 5..].eq_ignore_ascii_case(".gguf") {
+        return None;
+    }
+    let stem = &name[..name.len() - 5];
+    let (before_total, total) = stem.rsplit_once("-of-")?;
+    let (prefix, index) = before_total.rsplit_once('-')?;
+    let index = index.parse::<usize>().ok()?;
+    let total = total.parse::<usize>().ok()?;
+    (!prefix.is_empty() && index > 0 && total > 0 && index <= total)
+        .then_some((prefix, index, total))
+}
+
+/// Size of a GGUF on disk, summing every sibling shard when `path` is part of
+/// a complete llama.cpp split set (`model-00001-of-00002.gguf` etc.).
+///
+/// The fit planner needs the whole model's size; reading only shard 1 makes a
+/// split model look far smaller than it is (e.g. Unsloth UD quants split off
+/// the Engram table into a second shard).
+pub fn path_size_bytes_including_split_shards(path: &std::path::Path) -> Option<u64> {
+    let meta = std::fs::metadata(path).ok()?;
+    let own_len = meta.len();
+    if !meta.is_file() {
+        return Some(own_len);
+    }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return Some(own_len);
+    };
+    let Some((prefix, _, total)) = parse_split_shard_name(name) else {
+        return Some(own_len);
+    };
+    if total > 4096 {
+        return Some(own_len);
+    }
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Some(own_len);
+    };
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return Some(own_len);
+    };
+    let mut sizes = vec![None; total + 1];
+    for entry in entries.flatten() {
+        let entry_path = entry.path();
+        let Some(entry_name) = entry_path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some((entry_prefix, index, entry_total)) = parse_split_shard_name(entry_name) else {
+            continue;
+        };
+        if entry_prefix != prefix || entry_total != total {
+            continue;
+        }
+        if let Ok(entry_meta) = entry.metadata()
+            && entry_meta.is_file()
+        {
+            sizes[index] = Some(entry_meta.len());
+        }
+    }
+    if sizes[1..].iter().all(Option::is_some) {
+        let mut total_bytes = 0_u64;
+        for size in sizes.into_iter().flatten() {
+            total_bytes = total_bytes.saturating_add(size);
+        }
+        Some(total_bytes)
+    } else {
+        Some(own_len)
+    }
+}
+
 impl ModelSummary {
     /// Build a ModelSummary from a file path and metadata already available in
     /// ModelConfig / GgufMetadata.
@@ -248,8 +318,9 @@ impl ModelSummary {
         ngl_pinned: bool,
         pinned_ngl: Option<u32>,
     ) -> Self {
-        let meta = std::fs::metadata(file_path).ok();
-        let file_size_mb = meta.map(|m| m.len() / (1024 * 1024)).unwrap_or(0);
+        let file_size_mb = path_size_bytes_including_split_shards(std::path::Path::new(file_path))
+            .map(|bytes| bytes / (1024 * 1024))
+            .unwrap_or(0);
         let file_name = std::path::Path::new(file_path)
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -2142,5 +2213,48 @@ mod cpu_only_tests {
             (plans[0].context_size, plans[0].ngl, plans[0].mtp),
             (8192, 0, false)
         );
+    }
+}
+
+#[cfg(test)]
+mod split_shard_size_tests {
+    use super::*;
+
+    #[test]
+    fn model_summary_sums_complete_split_shards() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir
+            .path()
+            .join("Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf");
+        let second = dir
+            .path()
+            .join("Qwen4-35B-A3B-UD-Q5_K_M-00002-of-00002.gguf");
+        std::fs::write(&first, vec![0_u8; 2 * 1024 * 1024]).unwrap();
+        std::fs::write(&second, vec![0_u8; 3 * 1024 * 1024]).unwrap();
+
+        let summary = ModelSummary::from_file(
+            first.to_str().unwrap(),
+            Some(40),
+            Some("qwen4".to_string()),
+            Some(32768),
+            32768,
+            false,
+            None,
+        );
+
+        assert_eq!(summary.file_size_mb, 5);
+        assert!(summary.model_fingerprint.ends_with(":5"));
+    }
+
+    #[test]
+    fn model_summary_falls_back_to_single_shard_when_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("model-Q4_K_M-00001-of-00002.gguf");
+        std::fs::write(&first, vec![0_u8; 2 * 1024 * 1024]).unwrap();
+
+        let summary =
+            ModelSummary::from_file(first.to_str().unwrap(), None, None, None, 8192, false, None);
+
+        assert_eq!(summary.file_size_mb, 2);
     }
 }

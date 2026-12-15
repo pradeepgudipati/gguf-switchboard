@@ -28,6 +28,9 @@ pub async fn cmd_search(args: &[String]) -> Result<(), Box<dyn std::error::Error
     if args.get(1).is_some_and(|a| a == "vllm") {
         return cmd_search_vllm(&args[1..]).await;
     }
+    if args.get(1).is_some_and(|a| a == "files") {
+        return cmd_files(&args[1..]).await;
+    }
 
     let mut query: Option<String> = None;
     let mut limit: u32 = 10;
@@ -201,9 +204,10 @@ fn search_commands_help() -> String {
     "\nCommands:\n  \
      ggs models search <query>                 GGUF/llama.cpp models\n  \
      ggs models search vllm <query>            safetensors/vLLM models (preferred when available)\n  \
+     ggs models search files <repo|model>      list a repo's GGUF files (recursive, split-aware)\n  \
      ggs models pull <repo> [--quant Q]         download + register a GGUF model\n  \
      ggs models pull vllm <repo> [--draft ...]  download + register a vLLM model\n  \
-     ggs models files <repo>                    list a repo's files\n"
+     ggs models files <repo|model>              list a repo's GGUF files (recursive, split-aware)\n"
         .to_string()
 }
 
@@ -623,57 +627,235 @@ fn render_search_table(hits: &[Value], assessments: &[SearchAssessment]) -> Stri
 
 // ── models files ─────────────────────────────────────────────────────────────
 
-/// `gguf-switchboard models files <repo-id>`
+/// `gguf-switchboard models files <repo-id|model-name>`
 pub async fn cmd_files(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let repo = args
-        .get(1)
-        .ok_or("models files: missing repository id (e.g. bartowski/Qwen3.5-9B-GGUF)")?;
+    let query = args.get(1).ok_or(
+        "models files: missing repository id or model name (e.g. unsloth/Qwen4-35B-A3B-GGUF)",
+    )?;
 
     let client = hf_download::build_hf_client().await?;
-    let entries = hf_download::fetch_repo_tree(&client, repo).await?;
+    let repo = resolve_files_repo(&client, query).await?;
+    let entries = hf_download::fetch_repo_tree(&client, &repo).await?;
 
     if entries.is_empty() {
         println!("No .gguf files found in {repo}");
         return Ok(());
     }
 
-    // Split main models from mmproj / projector files.
-    let (models, mmproj): (Vec<_>, Vec<_>) = entries.iter().partition(|e| is_model_gguf(&e.path));
+    let hw = HardwareCtx::detect(None);
+    print!("{}", render_files_report(&repo, &entries, &hw));
+    Ok(())
+}
 
-    if !models.is_empty() {
-        let hw = HardwareCtx::detect(None);
-        println!(
-            "  {:<44} {:<12} {:<10} {:<10} QUANT",
-            "FILENAME", "SIZE", "SPEED", "PRECISION"
-        );
-        for entry in &models {
-            let size = format_bytes(entry.size);
-            let quant = extract_quant(&entry.path);
-            let speed = quant_profile::estimate_speed(entry.size, &hw);
-            let quality = quant_profile::quant_quality(&quant);
-            println!(
-                "  {:<44} {:<12} {:<10} {:<10} {}",
-                entry.path,
+/// Accept either a full `org/repo` id or a plain model name; plain names are
+/// resolved through HF search and only used automatically when unambiguous.
+async fn resolve_files_repo(
+    client: &reqwest::Client,
+    query: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let query = query.trim();
+    if query.contains('/') {
+        return Ok(query.to_string());
+    }
+    let url = reqwest::Url::parse_with_params(
+        HF_MODELS_API,
+        &[("search", query), ("filter", "gguf"), ("limit", "5")],
+    )
+    .map_err(|e| RuntimeError::InternalError(e.to_string()))?;
+    let resp = client.get(url).send().await.map_err(RuntimeError::from)?;
+    if !resp.status().is_success() {
+        return Err(format!("HF API search failed: HTTP {}", resp.status()).into());
+    }
+    let hits: Vec<Value> = resp.json().await.map_err(RuntimeError::from)?;
+    let repos = hits
+        .iter()
+        .filter_map(|hit| hit.get("id").and_then(Value::as_str))
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    if repos.is_empty() {
+        return Err(format!("models files: no GGUF repositories found for \"{query}\"").into());
+    }
+    if let Some(exact) = repos.iter().find(|repo| {
+        repo.rsplit('/')
+            .next()
+            .is_some_and(|name| name.eq_ignore_ascii_case(query))
+    }) {
+        return Ok(exact.clone());
+    }
+    if repos.len() == 1 {
+        return Ok(repos[0].clone());
+    }
+    println!("Multiple GGUF repositories match \"{query}\":");
+    for repo in &repos {
+        println!("  {repo}");
+    }
+    Err("models files: pass a full repository id (org/repo)".into())
+}
+
+#[derive(Debug, Clone)]
+struct ModelFileGroup<'a> {
+    quant: String,
+    /// Logical filename shown for the group (split shard marker stripped).
+    display_path: String,
+    entries: Vec<&'a HfTreeEntry>,
+    total_bytes: u64,
+    declared_shards: Option<usize>,
+    complete: bool,
+}
+
+/// Group model GGUF entries into logical single-file or split-shard options.
+fn collect_model_file_groups<'a>(entries: &[&'a HfTreeEntry]) -> Vec<ModelFileGroup<'a>> {
+    let mut groups = Vec::new();
+    let mut split_groups: BTreeMap<String, Vec<&'a HfTreeEntry>> = BTreeMap::new();
+
+    for entry in entries.iter().copied() {
+        if !is_model_gguf(&entry.path) || is_auxiliary_model_file(&entry.path) {
+            continue;
+        }
+        if let Some((prefix, _, _)) = split_model_part(&entry.path) {
+            split_groups
+                .entry(prefix.to_string())
+                .or_default()
+                .push(entry);
+        } else {
+            groups.push(ModelFileGroup {
+                quant: extract_quant(&entry.path),
+                display_path: entry.path.clone(),
+                entries: vec![entry],
+                total_bytes: entry.size,
+                declared_shards: None,
+                complete: true,
+            });
+        }
+    }
+
+    for (prefix, mut shards) in split_groups {
+        shards.sort_by_key(|entry| {
+            split_model_part(&entry.path)
+                .map(|(_, index, _)| index)
+                .unwrap_or(0)
+        });
+        let totals = shards
+            .iter()
+            .filter_map(|entry| split_model_part(&entry.path).map(|(_, _, total)| total))
+            .collect::<HashSet<_>>();
+        let declared = if totals.len() == 1 {
+            totals.into_iter().next()
+        } else {
+            None
+        };
+        let complete = declared.is_some_and(|total| {
+            if shards.len() != total {
+                return false;
+            }
+            let mut indices = shards
+                .iter()
+                .filter_map(|entry| split_model_part(&entry.path).map(|(_, index, _)| index))
+                .collect::<Vec<_>>();
+            indices.sort_unstable();
+            indices.into_iter().eq(1..=total)
+        });
+        let total_bytes = shards
+            .iter()
+            .fold(0_u64, |sum, entry| sum.saturating_add(entry.size));
+        groups.push(ModelFileGroup {
+            quant: extract_quant(&prefix),
+            display_path: prefix,
+            entries: shards,
+            total_bytes,
+            declared_shards: declared,
+            complete,
+        });
+    }
+
+    groups.sort_by(|left, right| left.display_path.cmp(&right.display_path));
+    groups
+}
+
+fn render_files_report(repo: &str, entries: &[HfTreeEntry], hw: &HardwareCtx) -> String {
+    let mut output = String::new();
+    writeln!(output, "Repository: {repo}").expect("writing to a String cannot fail");
+
+    let (model_entries, non_models): (Vec<&HfTreeEntry>, Vec<&HfTreeEntry>) = entries
+        .iter()
+        .partition(|entry| is_model_gguf(&entry.path) && !is_auxiliary_model_file(&entry.path));
+    let (auxiliary, mmproj): (Vec<&HfTreeEntry>, Vec<&HfTreeEntry>) =
+        non_models.into_iter().partition(|entry| {
+            is_model_gguf(&entry.path) || is_auxiliary_model_file(&entry.path) || {
+                let lower = entry.path.to_ascii_lowercase();
+                lower.contains("dspark") || lower.contains("draft")
+            }
+        });
+
+    let groups = collect_model_file_groups(&model_entries);
+    if !groups.is_empty() {
+        writeln!(
+            output,
+            "  {:<72} {:<10} {:<8} {:<11} {:<10} QUANT",
+            "MODEL", "SIZE", "SHARDS", "SPEED", "PRECISION"
+        )
+        .expect("writing to a String cannot fail");
+        for group in &groups {
+            let size = format_bytes(group.total_bytes);
+            let shards = match (group.declared_shards, group.complete) {
+                (Some(total), true) => total.to_string(),
+                (Some(total), false) => format!("{}/{total} incomplete", group.entries.len()),
+                (None, _) => group.entries.len().to_string(),
+            };
+            let speed = quant_profile::estimate_speed(group.total_bytes, hw);
+            let quality = quant_profile::quant_quality(&group.quant);
+            writeln!(
+                output,
+                "  {:<72} {:<10} {:<8} {:<11} {:<10} {}",
+                group.display_path,
                 size,
+                shards,
                 format!("~{:.0}tok/s", speed.tokens_per_sec),
                 format!("~{:.1}%", quality.quality_score),
-                quant
-            );
+                if group.quant.is_empty() {
+                    "-"
+                } else {
+                    &group.quant
+                }
+            )
+            .expect("writing to a String cannot fail");
+            if group.entries.len() > 1 || group.declared_shards.is_some() {
+                for entry in &group.entries {
+                    writeln!(
+                        output,
+                        "      {} ({})",
+                        entry.path,
+                        format_bytes(entry.size)
+                    )
+                    .expect("writing to a String cannot fail");
+                }
+            }
+        }
+    }
+
+    if !auxiliary.is_empty() {
+        if !groups.is_empty() {
+            writeln!(output).expect("writing to a String cannot fail");
+        }
+        writeln!(output, "  Auxiliary / draft models:").expect("writing to a String cannot fail");
+        for entry in &auxiliary {
+            writeln!(output, "  {:<72} {}", entry.path, format_bytes(entry.size))
+                .expect("writing to a String cannot fail");
         }
     }
 
     if !mmproj.is_empty() {
-        if !models.is_empty() {
-            println!();
+        if !groups.is_empty() || !auxiliary.is_empty() {
+            writeln!(output).expect("writing to a String cannot fail");
         }
-        println!("  Multimodal projectors:");
+        writeln!(output, "  Multimodal projectors:").expect("writing to a String cannot fail");
         for entry in &mmproj {
-            let size = format_bytes(entry.size);
-            println!("  {:<44} {}", entry.path, size);
+            writeln!(output, "  {:<72} {}", entry.path, format_bytes(entry.size))
+                .expect("writing to a String cannot fail");
         }
     }
 
-    Ok(())
+    output
 }
 
 // ── models pull ──────────────────────────────────────────────────────────────
@@ -772,7 +954,7 @@ pub async fn cmd_pull(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
         return Err(format!("No .gguf model files found in {repo}").into());
     }
 
-    // 2. Select file by quant.
+    // 2. Select model option by quant (a split quant selects all its shards).
     let selected = match &quant {
         Some(q) => {
             let capacity_bytes = if q.eq_ignore_ascii_case("auto") {
@@ -789,22 +971,38 @@ pub async fn cmd_pull(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
                 Ok(entry) => entry,
                 Err(reason) => {
                     println!("Could not resolve quant \"{q}\": {reason}. Available:");
-                    for entry in &model_entries {
-                        println!("  {} ({})", entry.path, extract_quant(&entry.path));
+                    for group in collect_model_file_groups(&model_entries)
+                        .into_iter()
+                        .filter(|group| group.complete)
+                    {
+                        println!("  {} ({})", group.display_path, group.quant);
                     }
                     return Err("models pull: no matching quantization".into());
                 }
             }
         }
         None => {
-            if model_entries.len() == 1 {
-                model_entries[0]
-            } else {
-                println!("Multiple .gguf files found; specify --quant:");
-                for entry in &model_entries {
-                    println!("  {} ({})", entry.path, extract_quant(&entry.path));
+            let mut complete = collect_model_file_groups(&model_entries)
+                .into_iter()
+                .filter(|group| group.complete);
+            match (complete.next(), complete.next()) {
+                (Some(group), None) => SelectedModel {
+                    quant: group.quant,
+                    entries: group.entries,
+                    total_bytes: group.total_bytes,
+                },
+                _ => {
+                    println!("Multiple model options found; specify --quant:");
+                    for group in collect_model_file_groups(&model_entries)
+                        .into_iter()
+                        .filter(|group| group.complete)
+                    {
+                        println!("  {} ({})", group.display_path, group.quant);
+                    }
+                    return Err(
+                        "models pull: --quant is required when multiple options exist".into(),
+                    );
                 }
-                return Err("models pull: --quant is required when multiple files exist".into());
             }
         }
     };
@@ -815,21 +1013,45 @@ pub async fn cmd_pull(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
         None => resolve_default_models_dir()?,
     };
 
-    // 4. Download.
+    // 4. Download (all shards, in order, flattened into dest_dir).
     println!("Repository: {repo}");
-    println!("Selected: {}", selected.path);
-    println!("Size: {}", format_bytes(selected.size));
-    let destination_name = Path::new(&selected.path)
-        .file_name()
-        .unwrap_or_else(|| selected.path.as_ref());
-    println!("Destination: {}", dest_dir.join(destination_name).display());
-    let downloaded =
-        hf_download::download_file_auto(&client, &repo, selected, &dest_dir, connections).await?;
+    println!(
+        "Selected: {} ({} file{})",
+        selected.quant,
+        selected.entries.len(),
+        if selected.entries.len() == 1 { "" } else { "s" }
+    );
+    println!("Size: {}", format_bytes(selected.total_bytes));
+    for entry in &selected.entries {
+        let name = Path::new(&entry.path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&entry.path);
+        println!("Destination: {}", dest_dir.join(name).display());
+    }
+    let mut downloaded_paths = Vec::with_capacity(selected.entries.len());
+    for entry in &selected.entries {
+        println!("Downloading {} ({})", entry.path, format_bytes(entry.size));
+        downloaded_paths.push(
+            hf_download::download_file_auto(&client, &repo, entry, &dest_dir, connections).await?,
+        );
+    }
+    let downloaded = downloaded_paths
+        .first()
+        .cloned()
+        .ok_or("models pull: selected model has no files")?;
 
-    // 5. Validate GGUF.
+    // 5. Validate GGUF (first shard carries the model header).
     let gguf_meta = match validate_gguf_model(&downloaded) {
         Ok(meta) => {
-            println!("✓ GGUF metadata validated");
+            if downloaded_paths.len() > 1 {
+                println!(
+                    "✓ GGUF metadata validated ({} split shards downloaded)",
+                    downloaded_paths.len()
+                );
+            } else {
+                println!("✓ GGUF metadata validated");
+            }
             meta
         }
         Err(reason) => {
@@ -936,7 +1158,7 @@ pub async fn cmd_pull(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
     let file_ref = downloaded
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| selected.path.clone());
+        .unwrap_or_else(|| selected.entries[0].path.clone());
 
     // Resolve the same way `models pull vllm` does: an explicit --registry wins,
     // then the canonical deployed registry whenever it exists, then a
@@ -966,7 +1188,7 @@ pub async fn cmd_pull(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
         }
     };
 
-    let kind = infer_kind_from_filename(&selected.path);
+    let kind = infer_kind_from_filename(&selected.entries[0].path);
 
     // Check if file is already registered.
     if let Some(existing) = registry.models.iter().find(|e| e.file == file_ref) {
@@ -989,9 +1211,9 @@ pub async fn cmd_pull(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
     {
         existing.file = file_ref;
         existing.hf_repo = existing.hf_repo.clone().or_else(|| Some(repo.clone()));
-        existing.min_vram_gb = existing
-            .min_vram_gb
-            .or_else(|| Some(((selected.size as f64 / 1_000_000_000.0).ceil() as u32).max(1)));
+        existing.min_vram_gb = existing.min_vram_gb.or_else(|| {
+            Some(((selected.total_bytes as f64 / 1_000_000_000.0).ceil() as u32).max(1))
+        });
         existing.mtp = existing.mtp.or(pulled_mtp);
         let alias = existing.alias.clone();
         registry.write(&registry_path)?;
@@ -1007,7 +1229,14 @@ pub async fn cmd_pull(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
     let used_aliases: HashSet<String> = registry.models.iter().map(|e| e.alias.clone()).collect();
     let alias = dedupe_alias(&alias, &used_aliases);
 
-    let entry = pulled_entry(&alias, &file_ref, &kind, &repo, selected.size, pulled_mtp);
+    let entry = pulled_entry(
+        &alias,
+        &file_ref,
+        &kind,
+        &repo,
+        selected.total_bytes,
+        pulled_mtp,
+    );
     registry.models.push(entry);
 
     registry.write(&registry_path)?;
@@ -3075,7 +3304,8 @@ fn is_model_gguf(path: &str) -> bool {
 }
 
 fn is_auxiliary_model_file(path: &str) -> bool {
-    let filename = Path::new(path)
+    let path_ref = Path::new(path);
+    let filename = path_ref
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or(path)
@@ -3085,13 +3315,34 @@ fn is_auxiliary_model_file(path: &str) -> bool {
         .filter(|token| !token.is_empty())
         .collect::<Vec<_>>();
     let has_dspark = tokens.contains(&"dspark");
+    let has_dflash = tokens.first() == Some(&"dflash");
     let quant_tokens = filename
         .trim_end_matches(".gguf")
         .split(['-', '.'])
         .filter(|token| is_quant_token(&token.to_ascii_uppercase()))
         .count();
+    // Drafting/speculative heads often live in their own subdirectories
+    // (e.g. Unsloth's `MTP/` folder holding `mtp-*` and `dflash-*` files).
+    let in_draft_directory = path_ref
+        .parent()
+        .into_iter()
+        .flat_map(Path::components)
+        .filter_map(|component| component.as_os_str().to_str())
+        .any(|component| {
+            component
+                .to_ascii_lowercase()
+                .split(|character: char| !character.is_ascii_alphanumeric())
+                .any(|token| {
+                    matches!(
+                        token,
+                        "mtp" | "draft" | "drafts" | "drafter" | "dspark" | "dflash" | "speculator"
+                    )
+                })
+        });
     (tokens.contains(&"mtp") && quant_tokens > 1)
         || (has_dspark && (tokens.first() == Some(&"dspark") || tokens.contains(&"support")))
+        || has_dflash
+        || in_draft_directory
 }
 
 fn split_model_part(path: &str) -> Option<(&str, usize, usize)> {
@@ -3194,46 +3445,16 @@ fn balanced_quant(
 }
 
 fn complete_model_options(entries: &[HfTreeEntry]) -> Vec<ModelOption> {
+    let entry_refs = entries.iter().collect::<Vec<_>>();
     let mut options: HashMap<String, u64> = HashMap::new();
-    let mut split_groups: HashMap<&str, (usize, BTreeMap<usize, u64>, bool)> = HashMap::new();
-
-    for entry in entries
-        .iter()
-        .filter(|entry| is_model_gguf(&entry.path) && !is_auxiliary_model_file(&entry.path))
-    {
-        if let Some((prefix, index, total)) = split_model_part(&entry.path) {
-            let group = split_groups
-                .entry(prefix)
-                .or_insert_with(|| (total, BTreeMap::new(), true));
-            if group.0 != total || group.1.insert(index, entry.size).is_some() {
-                group.2 = false;
-            }
-        } else {
-            let quant = extract_quant(&entry.path);
-            if !quant.is_empty() {
-                options
-                    .entry(quant)
-                    .and_modify(|bytes| *bytes = (*bytes).min(entry.size))
-                    .or_insert(entry.size);
-            }
+    for group in collect_model_file_groups(&entry_refs) {
+        if !group.complete || group.quant.is_empty() {
+            continue;
         }
-    }
-
-    for (prefix, (expected, shards, valid)) in split_groups {
-        if valid && shards.len() == expected && shards.keys().copied().eq(1..=expected) {
-            let size = shards
-                .values()
-                .try_fold(0_u64, |total, size| total.checked_add(*size));
-            if let Some(size) = size {
-                let quant = extract_quant(prefix);
-                if !quant.is_empty() {
-                    options
-                        .entry(quant)
-                        .and_modify(|bytes| *bytes = (*bytes).min(size))
-                        .or_insert(size);
-                }
-            }
-        }
+        options
+            .entry(group.quant)
+            .and_modify(|bytes| *bytes = (*bytes).min(group.total_bytes))
+            .or_insert(group.total_bytes);
     }
 
     let mut options = options
@@ -3248,31 +3469,47 @@ fn complete_model_options(entries: &[HfTreeEntry]) -> Vec<ModelOption> {
     options
 }
 
+fn quant_base_label(quant: &str) -> &str {
+    quant.strip_prefix("UD-").unwrap_or(quant)
+}
+
 fn is_supported(model_bytes: Option<u64>, capacity_bytes: u64) -> bool {
     model_bytes.is_some_and(|bytes| u128::from(bytes) * 120 <= u128::from(capacity_bytes) * 100)
 }
 
+#[derive(Debug, Clone)]
+struct SelectedModel<'a> {
+    quant: String,
+    entries: Vec<&'a HfTreeEntry>,
+    total_bytes: u64,
+}
+
 fn select_quant_entry<'a>(
-    entries: &'a [&'a HfTreeEntry],
+    entries: &[&'a HfTreeEntry],
     selector: &str,
     capacity_bytes: u64,
     repository: &str,
-) -> Result<&'a HfTreeEntry, String> {
+) -> Result<SelectedModel<'a>, String> {
     let selector = selector.trim().to_ascii_uppercase();
+    let groups = collect_model_file_groups(entries)
+        .into_iter()
+        .filter(|group| group.complete && !group.quant.is_empty())
+        .collect::<Vec<_>>();
 
     if selector == "AUTO" {
         if contains_auxiliary_token(repository) {
             return Err("auto selection is disabled for an auxiliary repository".to_string());
         }
-        return entries
-            .iter()
-            .copied()
-            .filter(|entry| !is_auxiliary_model_file(&entry.path))
-            .filter(|entry| !contains_auxiliary_token(&entry.path))
-            .filter(|entry| split_model_part(&entry.path).is_none())
-            .filter(|entry| !extract_quant(&entry.path).is_empty())
-            .filter(|entry| is_supported(Some(entry.size), capacity_bytes))
-            .max_by_key(|entry| entry.size)
+        return groups
+            .into_iter()
+            .filter(|group| !contains_auxiliary_token(&group.display_path))
+            .filter(|group| is_supported(Some(group.total_bytes), capacity_bytes))
+            .max_by_key(|group| group.total_bytes)
+            .map(|group| SelectedModel {
+                quant: group.quant,
+                entries: group.entries,
+                total_bytes: group.total_bytes,
+            })
             .ok_or_else(|| "no quantization fits the detected hardware capacity".to_string());
     }
 
@@ -3290,25 +3527,44 @@ fn select_quant_entry<'a>(
             format!("{selector}_0"),
             format!("{selector}_1"),
         ];
-        preferences
-            .into_iter()
-            .find(|preference| {
-                entries
-                    .iter()
-                    .any(|entry| extract_quant(&entry.path) == *preference)
-            })
-            .ok_or_else(|| format!("no preferred {selector} quantization is available"))?
+        let mut found = None;
+        for preference in preferences {
+            if groups.iter().any(|group| group.quant == preference) {
+                found = Some(preference);
+                break;
+            }
+            if let Some(group) = groups
+                .iter()
+                .find(|group| quant_base_label(&group.quant) == preference)
+            {
+                found = Some(group.quant.clone());
+                break;
+            }
+        }
+        found.ok_or_else(|| format!("no preferred {selector} quantization is available"))?
     } else {
-        selector
+        selector.clone()
     };
 
-    let matches = entries
+    let exact = groups
         .iter()
-        .copied()
-        .filter(|entry| extract_quant(&entry.path) == target)
+        .filter(|group| group.quant == target)
         .collect::<Vec<_>>();
+    let matches = if !exact.is_empty() {
+        exact
+    } else {
+        let target_base = quant_base_label(&target);
+        groups
+            .iter()
+            .filter(|group| quant_base_label(&group.quant) == target_base)
+            .collect::<Vec<_>>()
+    };
     match matches.as_slice() {
-        [entry] => Ok(*entry),
+        [group] => Ok(SelectedModel {
+            quant: group.quant.clone(),
+            entries: group.entries.clone(),
+            total_bytes: group.total_bytes,
+        }),
         [] => Err(format!("quantization {target} is not available")),
         _ => Err(format!(
             "multiple files provide {target}; use a repository with one file per quantization"
@@ -3392,6 +3648,11 @@ fn assess_repository(
     let recommended_quant = quants
         .iter()
         .find(|option| option.quant == "Q4_K_M")
+        .or_else(|| {
+            quants
+                .iter()
+                .find(|option| quant_base_label(&option.quant) == "Q4_K_M")
+        })
         .or_else(|| quants.last())
         .map(|option| option.quant.clone());
 
@@ -3437,6 +3698,10 @@ fn assess_repository(
 }
 
 /// Extract a quantization label from a GGUF filename.
+///
+/// Recognizes Unsloth Dynamic `UD-` labels (`UD-Q5_K_M`, `UD-Q4_K_XL`,
+/// `UD-IQ1_M`) and returns the full label, inspecting both the filename and
+/// the containing quant directory.
 fn extract_quant(filename: &str) -> String {
     let stem = Path::new(filename)
         .file_stem()
@@ -3445,10 +3710,23 @@ fn extract_quant(filename: &str) -> String {
 
     // Look for common quant patterns: Q4_K_M, Q5_K_S, IQ4_NL, BF16, etc.
     let parts: Vec<&str> = stem.split(['-', '.']).collect();
-    for part in parts.iter().rev() {
+    for (index, part) in parts.iter().enumerate().rev() {
         let upper = part.to_ascii_uppercase();
         if is_quant_token(&upper) {
-            return upper;
+            let has_ud_prefix = index > 0 && parts[index - 1].eq_ignore_ascii_case("UD");
+            if has_ud_prefix {
+                return format!("UD-{upper}");
+            }
+            let ud_dir = format!("UD-{upper}");
+            let from_directory = Path::new(filename)
+                .components()
+                .filter_map(|component| component.as_os_str().to_str())
+                .any(|component| component.eq_ignore_ascii_case(&ud_dir));
+            return if from_directory {
+                format!("UD-{upper}")
+            } else {
+                upper
+            };
         }
     }
     String::new()
@@ -3546,10 +3824,11 @@ mod tests {
         ModelOption, QuantRecommendation, SearchAssessment, UpdateStatus, assess_repository,
         balanced_quant, chat_url_from_config, classify_gguf_update, complete_model_options,
         extract_quant, extract_speed_stats, filter_hits_by_org, find_renamed_matches,
-        format_hardware_summary, is_standalone_model, is_supported, normalize_oid,
-        parse_check_updates_args, parse_connections, parse_update_args, refresh_url_from_config,
-        render_search_table, resolve_default_models_dir_inner, resolve_vllm_registry_path,
-        sample_pull_command, select_quant_entry, sha256_hex_file,
+        format_hardware_summary, is_auxiliary_model_file, is_standalone_model, is_supported,
+        normalize_oid, parse_check_updates_args, parse_connections, parse_update_args,
+        refresh_url_from_config, render_files_report, render_search_table,
+        resolve_default_models_dir_inner, resolve_vllm_registry_path, sample_pull_command,
+        select_quant_entry, sha256_hex_file,
     };
     use crate::config::hf_download::HfTreeEntry;
     use crate::quant_profile;
@@ -3780,9 +4059,91 @@ mod tests {
     }
 
     #[test]
+    fn extract_quant_recognizes_unsloth_ud_labels_and_nested_paths() {
+        assert_eq!(
+            extract_quant("UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf"),
+            "UD-Q5_K_M"
+        );
+        assert_eq!(
+            extract_quant("UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL.gguf"),
+            "UD-Q4_K_XL"
+        );
+        assert_eq!(extract_quant("UD-Q5_K_M/model-Q5_K_M.gguf"), "UD-Q5_K_M");
+        assert_eq!(
+            extract_quant("Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf"),
+            "UD-Q5_K_M"
+        );
+    }
+
+    #[test]
     fn extract_quant_rejects_descriptive_q_tokens() {
         assert_eq!(extract_quant("model-Q4KExperts-Q8Out-chat.gguf"), "");
         assert_eq!(extract_quant("model-Q2KDown-chat.gguf"), "");
+    }
+
+    #[test]
+    fn auxiliary_detection_excludes_mtp_directory_and_dflash_heads() {
+        assert!(is_auxiliary_model_file("MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf"));
+        assert!(is_auxiliary_model_file(
+            "MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf"
+        ));
+        assert!(is_auxiliary_model_file("dflash-Qwen4-35B-A3B-Q8_0.gguf"));
+        assert!(!is_auxiliary_model_file(
+            "UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf"
+        ));
+    }
+
+    #[test]
+    fn complete_model_options_groups_ud_split_shards_and_ignores_draft_heads() {
+        let entries = [
+            tree_entry(
+                "UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf",
+                27_000,
+            ),
+            tree_entry(
+                "UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00002-of-00002.gguf",
+                15_000,
+            ),
+            tree_entry("MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf", 240),
+            tree_entry("MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf", 2_000),
+            tree_entry("mmproj-F16.gguf", 900),
+        ];
+
+        let options = complete_model_options(&entries);
+
+        assert_eq!(options.len(), 1);
+        assert_eq!(options[0].quant, "UD-Q5_K_M");
+        assert_eq!(options[0].bytes, 42_000);
+    }
+
+    #[test]
+    fn files_report_lists_nested_ud_split_shards_and_draft_auxiliary() {
+        let entries = [
+            tree_entry("mmproj-F16.gguf", 900_000_000),
+            tree_entry(
+                "UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf",
+                27_000_000_000,
+            ),
+            tree_entry(
+                "UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00002-of-00002.gguf",
+                15_360_000_000,
+            ),
+            tree_entry("MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf", 1_500_000_000),
+        ];
+        let report = render_files_report(
+            "unsloth/Qwen4-35B-A3B-GGUF",
+            &entries,
+            &HardwareCtx::default(),
+        );
+
+        assert!(report.contains("UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M"));
+        assert!(report.contains("UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf"));
+        assert!(report.contains("UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00002-of-00002.gguf"));
+        assert!(report.contains("UD-Q5_K_M"));
+        assert!(report.contains("Auxiliary / draft models:"));
+        assert!(report.contains("MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf"));
+        assert!(report.contains("Multimodal projectors:"));
+        assert!(report.contains("mmproj-F16.gguf"));
     }
 
     #[test]
@@ -3795,7 +4156,31 @@ mod tests {
 
         let selected = select_quant_entry(&candidates, "q4_k_m", 0, "org/model").unwrap();
 
-        assert_eq!(selected.path, "model-Q4_K_M.gguf");
+        assert_eq!(selected.entries[0].path, "model-Q4_K_M.gguf");
+    }
+
+    #[test]
+    fn quant_selector_supports_ud_labels_and_split_groups() {
+        let entries = [
+            tree_entry("UD-Q5_K_M/model-UD-Q5_K_M-00001-of-00002.gguf", 27_000),
+            tree_entry("UD-Q5_K_M/model-UD-Q5_K_M-00002-of-00002.gguf", 15_000),
+            tree_entry("UD-Q4_K_M/model-UD-Q4_K_M.gguf", 35_000),
+        ];
+        let candidates = entries.iter().collect::<Vec<_>>();
+
+        let selected = select_quant_entry(&candidates, "UD-Q5_K_M", 0, "org/model").unwrap();
+        assert_eq!(selected.total_bytes, 42_000);
+        assert_eq!(selected.entries.len(), 2);
+        assert!(selected.entries[0].path.ends_with("00001-of-00002.gguf"));
+
+        // Family and exact selector also resolve UD variants.
+        let selected = select_quant_entry(&candidates, "Q5_K_M", 0, "org/model").unwrap();
+        assert_eq!(selected.quant, "UD-Q5_K_M");
+        let selected = select_quant_entry(&candidates, "Q5", 0, "org/model").unwrap();
+        assert_eq!(selected.quant, "UD-Q5_K_M");
+
+        let selected = select_quant_entry(&candidates, "auto", 60_000, "org/model").unwrap();
+        assert_eq!(selected.quant, "UD-Q5_K_M");
     }
 
     #[test]
@@ -3809,7 +4194,7 @@ mod tests {
 
         let selected = select_quant_entry(&candidates, "Q4", 0, "org/model").unwrap();
 
-        assert_eq!(selected.path, "model-Q4_K_M.gguf");
+        assert_eq!(selected.entries[0].path, "model-Q4_K_M.gguf");
     }
 
     #[test]
@@ -3823,7 +4208,7 @@ mod tests {
 
         let selected = select_quant_entry(&candidates, "K_M", 0, "org/model").unwrap();
 
-        assert_eq!(selected.path, "model-Q4_K_M.gguf");
+        assert_eq!(selected.entries[0].path, "model-Q4_K_M.gguf");
     }
 
     #[test]
@@ -3837,7 +4222,7 @@ mod tests {
 
         let selected = select_quant_entry(&candidates, "auto", 4_800, "org/model").unwrap();
 
-        assert_eq!(selected.path, "model-Q4_K_M.gguf");
+        assert_eq!(selected.entries[0].path, "model-Q4_K_M.gguf");
     }
 
     #[test]
@@ -3861,7 +4246,7 @@ mod tests {
 
         let selected = select_quant_entry(&candidates, "auto", 9_600, "org/model").unwrap();
 
-        assert_eq!(selected.path, "model-Q4_K_M.gguf");
+        assert_eq!(selected.entries[0].path, "model-Q4_K_M.gguf");
     }
 
     #[test]

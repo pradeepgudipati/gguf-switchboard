@@ -43,6 +43,15 @@ The footer legend explains each column. The `"~"` prefix on SPEED and PRECISION 
 
 When a repo has SUPPORTED=No (no fitting named quant, or an auxiliary-only repo), SPEED/BALANCED/PRECISION show `-` and QUANT is empty — the repo is listed but no recommendations are made.
 
+## List files in a Hugging Face repo
+
+```bash
+ggs models files unsloth/Qwen4-35B-A3B-GGUF
+ggs models search files unsloth/Qwen4-35B-A3B-GGUF
+```
+
+File listing traverses nested quant directories (including Unsloth `UD-Q4_K_M`, `UD-Q5_K_M`, `UD-Q5_K_XL`, etc.), groups llama.cpp split shards with their combined size, and reports draft/MTP heads separately. Unsloth Dynamic `UD-` labels are scored in search and pull selection using their underlying quant family. Split models are measured by all shards in the fit planner.
+
 ## Search SafeTensors/vLLM models
 
 ```bash

@@ -123,12 +123,25 @@ pub struct QuantQuality {
 /// (e.g. an unrecognized `Q4_K_XL` falls back to the `Q4_*` entries' average)
 /// with [`Confidence::Extrapolated`]; otherwise a conservative mid-table guess.
 pub fn quant_quality(quant: &str) -> QuantQuality {
-    let upper = quant.trim().to_ascii_uppercase();
+    let normalized = quant.trim().to_ascii_uppercase();
+    // Unsloth Dynamic quants (e.g. `UD-Q5_K_M`, `UD-Q4_K_XL`) repackage a
+    // standard bit-width family with per-tensor dynamism. Score them against
+    // the underlying family/label, marking the result extrapolated since the
+    // published measurements are for the standard quant, not UD itself.
+    let (upper, is_dynamic) = match normalized.strip_prefix("UD-") {
+        Some(base) => (base.to_string(), true),
+        None => (normalized, false),
+    };
 
     if let Some(&(_, pct, confidence)) = QUANT_PPL_INCREASE_PCT
         .iter()
         .find(|(label, _, _)| *label == upper)
     {
+        let confidence = if is_dynamic {
+            Confidence::Extrapolated
+        } else {
+            confidence
+        };
         return build_quality(pct, confidence);
     }
 
@@ -452,6 +465,18 @@ mod tests {
         let q = quant_quality("XYZ_MADEUP");
         assert_eq!(q.confidence, Confidence::Extrapolated);
         assert!((q.quality_score - 90.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn quality_supports_unsloth_dynamic_ud_labels() {
+        let ud = quant_quality("UD-Q5_K_M");
+        let base = quant_quality("Q5_K_M");
+        assert!((ud.quality_score - base.quality_score).abs() < 0.01);
+        assert_eq!(ud.confidence, Confidence::Extrapolated);
+
+        let ud_xl = quant_quality("UD-Q4_K_XL");
+        assert_eq!(ud_xl.confidence, Confidence::Extrapolated);
+        assert!(ud_xl.ppl_increase_pct > 2.0 && ud_xl.ppl_increase_pct < 6.0);
     }
 
     #[test]

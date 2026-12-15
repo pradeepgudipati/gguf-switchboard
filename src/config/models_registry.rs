@@ -1255,9 +1255,8 @@ fn normalize_priority_entries(entries: &mut [RegistryEntry]) {
 }
 
 fn file_size_gb(path: &str) -> Option<f64> {
-    std::fs::metadata(path)
-        .ok()
-        .map(|meta| meta.len() as f64 / 1_073_741_824.0)
+    crate::fit::path_size_bytes_including_split_shards(Path::new(path))
+        .map(|bytes| bytes as f64 / 1_073_741_824.0)
 }
 
 /// Suggest a context window (`-c`) from available VRAM and model file size,
@@ -2632,8 +2631,18 @@ fn strip_quant_suffix(name: &str) -> String {
             }
         }
 
+        if let Some(stripped) = strip_split_shard_suffix(&result) {
+            result = stripped;
+        }
+
         if let Some(stripped) = strip_dynamic_quant_suffix(&result) {
             result = stripped;
+            // Unsloth Dynamic quants carry a `UD-` marker before the quant
+            // label (`model-UD-Q5_K_M`); strip it with the quant suffix so the
+            // alias stays `model`, matching the non-UD release.
+            if let Some(stripped) = result.strip_suffix("-ud") {
+                result = stripped.to_string();
+            }
         }
 
         if result == before {
@@ -2641,6 +2650,19 @@ fn strip_quant_suffix(name: &str) -> String {
         }
     }
     result
+}
+
+/// Strip a llama.cpp split-shard marker (`-00001-of-00002`) from a stem.
+fn strip_split_shard_suffix(name: &str) -> Option<String> {
+    let (before_total, total) = name.rsplit_once("-of-")?;
+    if total.is_empty() || !total.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let (prefix, index) = before_total.rsplit_once('-')?;
+    if prefix.is_empty() || index.is_empty() || !index.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(prefix.to_string())
 }
 
 fn strip_dynamic_quant_suffix(name: &str) -> Option<String> {
@@ -3479,6 +3501,18 @@ mod tests {
         assert!(!models.contains_key("bad"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn alias_strips_ud_quant_and_split_shard_suffix() {
+        assert_eq!(
+            alias_from_filename(Path::new("Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf")),
+            "qwen4-35b-a3b"
+        );
+        assert_eq!(
+            alias_from_filename(Path::new("Qwen4-35B-A3B-UD-Q4_K_XL.gguf")),
+            "qwen4-35b-a3b"
+        );
     }
 
     #[test]

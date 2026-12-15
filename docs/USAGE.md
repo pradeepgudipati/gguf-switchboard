@@ -131,8 +131,10 @@ See [docs/QUANT_SCORING.md](QUANT_SCORING.md) for the exact formulas, sources, a
 # Search Hugging Face for GGUF models
 ggs models search "Qwen3.5 9B"
 
-# Browse available files in a repo
+# Browse available files in a repo (recurses into quant folders and groups split shards;
+# accepts a full repo id or an unambiguous model name)
 ggs models files lmstudio-community/Qwen3.5-9B-GGUF
+ggs models search files unsloth/Qwen4-35B-A3B-GGUF
 
 # Download, validate, and register a model (runs a speed test if the server is up)
 ggs models pull lmstudio-community/Qwen3.5-9B-GGUF --quant Q4_K_M --dir /var/lib/gguf-switchboard/models
