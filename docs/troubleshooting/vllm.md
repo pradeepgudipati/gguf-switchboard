@@ -101,6 +101,24 @@ interpreter owned by someone else is the blocker.
 2. Install uv: `curl -LsSf https://astral.sh/uv/install.sh | sh`
 3. Check network connectivity
 
+## `Can't load image processor` / missing `preprocessor_config.json`
+
+**Error:** `OSError: Can't load image processor for '/var/lib/gguf-switchboard/vllm-models/...' ... make sure ... is the correct path to a directory containing a preprocessor_config.json file`
+
+**Cause:** the model is multimodal (for example `Qwen3_5ForConditionalGeneration`), and
+vLLM builds its multimodal budget during engine initialization even for text-only
+traffic. Older pulls only fetched text tokenizer/config files and skipped the
+processor configs, so the local model directory is incomplete.
+
+**Solutions:**
+
+1. Re-pull the model with the current build so the processor files are fetched:
+   `ggs models pull vllm <repo-id> --force` (already-downloaded weight shards are skipped).
+2. Or update the incomplete directory in place: `ggs models check-updates` should
+   report the missing processor files, and `ggs models update <alias> --yes` fetches them.
+3. Verify `preprocessor_config.json` (and `video_preprocessor_config.json` when the
+   repo ships one) exist in the model directory before retrying the load.
+
 ## SafeTensors architecture unsupported
 
 **Error:** `SafeTensors architecture unsupported by vLLM`

@@ -21,8 +21,14 @@ pub fn is_safetensors_repo(entries: &[HfTreeEntry]) -> bool {
 }
 
 /// Files worth pulling for a vLLM safetensors deployment: weight shards plus
-/// the small config/tokenizer files vLLM needs to serve the model. Excludes
-/// alternate formats (`.bin`, `.gguf`, `.onnx`) some repos ship alongside.
+/// the small config/tokenizer/processor files vLLM needs to serve the model.
+/// Excludes alternate formats (`.bin`, `.gguf`, `.onnx`) some repos ship
+/// alongside.
+///
+/// Multimodal repos (e.g. `Qwen3_5ForConditionalGeneration`) resolve an image
+/// or video processor during engine init even when serving text-only traffic,
+/// so `preprocessor_config.json` and `video_preprocessor_config.json` must be
+/// pulled too — without them vLLM fails with "Can't load image processor".
 pub fn is_vllm_serving_file(path: &str) -> bool {
     if path.ends_with(".safetensors") || path.ends_with(".safetensors.index.json") {
         return true;
@@ -31,12 +37,18 @@ pub fn is_vllm_serving_file(path: &str) -> bool {
         path,
         "config.json"
             | "generation_config.json"
+            | "preprocessor_config.json"
+            | "video_preprocessor_config.json"
+            | "processor_config.json"
             | "tokenizer.json"
             | "tokenizer_config.json"
+            | "tokenizer.model"
             | "special_tokens_map.json"
+            | "added_tokens.json"
             | "vocab.json"
             | "merges.txt"
             | "chat_template.jinja"
+            | "chat_template.json"
     )
 }
 
@@ -159,5 +171,40 @@ mod tests {
         let meta = parse_config_json("not json");
         assert!(meta.quantization.is_none());
         assert!(meta.architecture.is_none());
+    }
+
+    #[test]
+    fn serving_file_includes_multimodal_processor_configs() {
+        for path in [
+            "preprocessor_config.json",
+            "video_preprocessor_config.json",
+            "processor_config.json",
+        ] {
+            assert!(is_vllm_serving_file(path), "{path} must be pulled");
+        }
+    }
+
+    #[test]
+    fn serving_file_includes_weights_and_tokenizer_config() {
+        for path in [
+            "model.safetensors",
+            "layers-0.safetensors",
+            "model.safetensors.index.json",
+            "config.json",
+            "tokenizer.json",
+            "tokenizer.model",
+            "chat_template.jinja",
+        ] {
+            assert!(is_vllm_serving_file(path), "{path} must be pulled");
+        }
+        for path in [
+            "README.md",
+            "LICENSE",
+            "model.bin",
+            "model.gguf",
+            "model.onnx",
+        ] {
+            assert!(!is_vllm_serving_file(path), "{path} must be skipped");
+        }
     }
 }
