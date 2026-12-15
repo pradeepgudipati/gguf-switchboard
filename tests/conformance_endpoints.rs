@@ -4,8 +4,9 @@
 //! `scheduler_switch`) do not pin down end-to-end:
 //!
 //! 1. **API endpoint contracts** — chat/completions, legacy completions,
-//!    embeddings, `/v1/models{,/{id}}`, `/health` + `/status` shapes, and the
-//!    OpenAI-style error envelope on 404/400.
+//!    embeddings, SystemOne decision scoring, `/v1/models{,/{id}}`,
+//!    `/health` + `/status` shapes, and the OpenAI-style error envelope on
+//!    404/400.
 //! 2. **Streaming SSE behavior** — `text/event-stream` content type, `data:`
 //!    framing, `[DONE]` sentinel, no leakage of the sentinel into Responses
 //!    streams (covered in `responses.rs`), and stable per-chunk model naming.
@@ -37,11 +38,9 @@ async fn endpoint_server() -> (Router, Arc<Scheduler>, FakeLlamaServer, FakeLlam
     let config_file = write_scheduler_config(&fake_a, &fake_b);
     let config = Config::load(config_file.path().to_str().unwrap()).unwrap();
     let scheduler = Arc::new(Scheduler::new(config.clone()).await.unwrap());
-    let database = tempfile::NamedTempFile::new().unwrap();
-    let token_db = Arc::new(TokenDb::open(database.path()).unwrap());
-    let conformance_database = tempfile::NamedTempFile::new().unwrap();
+    let token_db = Arc::new(TokenDb::open(std::path::Path::new(":memory:")).unwrap());
     let conformance_history =
-        Arc::new(ConformanceHistory::open(conformance_database.path()).unwrap());
+        Arc::new(ConformanceHistory::open(std::path::Path::new(":memory:")).unwrap());
     let state = Arc::new(AppState::new(
         config,
         Arc::clone(&scheduler),
@@ -183,6 +182,215 @@ async fn chat_kind_model_is_rejected_on_embeddings_endpoint() {
 }
 
 #[tokio::test]
+async fn systemone_proxies_request_and_records_usage() {
+    let (server, scheduler, fake_a, fake_b) = endpoint_server().await;
+    let request = json!({
+        "model": "model-dec",
+        "state": {"ticket": "charged twice", "plan": "pro"},
+        "questions": {
+            "route": {
+                "type": "choice",
+                "instructions": "Which team should handle this?",
+                "criteria": {
+                    "billing": "payments, charges, refunds",
+                    "shipping": "delivery, tracking"
+                }
+            },
+            "angry": {"type": "noul", "instructions": "Is the customer angry?"}
+        },
+        "images": ["data:image/png;base64,AAAA"],
+        "custom_flag": true
+    });
+    let (status, body, _) = post_json(server.clone(), "/v1/systemone", request.clone()).await;
+
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    // The backend's placeholder model id must be replaced with the requested one.
+    assert_eq!(body["model"], "model-dec");
+    assert_eq!(body["answers"]["route"]["choice"], "billing");
+    assert_eq!(body["answers"]["route"]["probabilities"]["billing"], 0.9);
+    assert_eq!(body["answers"]["angry"]["type"], "noul");
+    assert_eq!(body["answers"]["angry"]["noul"], 0.8208);
+    assert_eq!(body["usage"]["input_tokens"], 130);
+    assert_eq!(body["usage"]["output_tokens"], 0);
+
+    // State, questions, images and unknown top-level fields pass through untouched.
+    let captured = fake_a.requests.lock().unwrap().clone();
+    assert_eq!(captured.len(), 1, "one backend systemone call expected");
+    assert_eq!(captured[0]["model"], "model-dec");
+    assert_eq!(captured[0]["state"], request["state"]);
+    assert_eq!(captured[0]["questions"], request["questions"]);
+    assert_eq!(captured[0]["images"], request["images"]);
+    assert_eq!(captured[0]["custom_flag"], true);
+
+    // Output tokens are always zero; total usage equals input tokens.
+    let (status, recent) = get_json(server, "/v1/usage/recent?limit=10").await;
+    assert_eq!(status, StatusCode::OK);
+    let record = recent["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["endpoint"] == "/v1/systemone")
+        .expect("systemone usage record");
+    assert_eq!(record["model"], "model-dec");
+    assert_eq!(record["prompt_tokens"], 130);
+    assert_eq!(record["completion_tokens"], 0);
+    assert_eq!(record["total_tokens"], 130);
+
+    scheduler.shutdown().await.unwrap();
+    drop((fake_a, fake_b));
+}
+
+#[tokio::test]
+async fn systemone_rejects_empty_questions_before_backend_call() {
+    let (server, scheduler, fake_a, fake_b) = endpoint_server().await;
+    let (status, body, _) = post_json(
+        server,
+        "/v1/systemone",
+        json!({
+            "model": "model-dec",
+            "state": "Customer message",
+            "questions": {}
+        }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["code"], "invalid_request");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("questions")
+    );
+    assert!(
+        fake_a.requests.lock().unwrap().is_empty(),
+        "empty questions must not reach the backend"
+    );
+
+    scheduler.shutdown().await.unwrap();
+    drop((fake_a, fake_b));
+}
+
+#[tokio::test]
+async fn systemone_rejects_non_decision_model() {
+    let (server, scheduler, fake_a, fake_b) = endpoint_server().await;
+    let (status, body, _) = post_json(
+        server,
+        "/v1/systemone",
+        json!({
+            "model": "model-a",
+            "state": "Customer message",
+            "questions": {
+                "angry": {"type": "noul", "instructions": "Is the customer angry?"}
+            }
+        }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["code"], "invalid_request");
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(message.contains("kind=chat"), "{message}");
+    assert!(message.contains("/v1/systemone"), "{message}");
+    assert!(
+        fake_a.requests.lock().unwrap().is_empty(),
+        "wrong-kind request must not reach the backend"
+    );
+
+    scheduler.shutdown().await.unwrap();
+    drop((fake_a, fake_b));
+}
+
+#[tokio::test]
+async fn decision_model_is_rejected_on_chat_endpoint() {
+    let (server, scheduler, fake_a, fake_b) = endpoint_server().await;
+    let (status, body, _) = post_json(
+        server,
+        "/v1/chat/completions",
+        json!({
+            "model": "model-dec",
+            "messages": [{"role": "user", "content": "hi"}]
+        }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["code"], "invalid_request");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("kind=decision")
+    );
+    assert!(
+        fake_a.requests.lock().unwrap().is_empty(),
+        "decision model must not reach the chat backend"
+    );
+
+    scheduler.shutdown().await.unwrap();
+    drop((fake_a, fake_b));
+}
+
+#[tokio::test]
+async fn systemone_unknown_model_returns_openai_error_envelope() {
+    let (server, scheduler, fake_a, fake_b) = endpoint_server().await;
+    let (status, body, _) = post_json(
+        server,
+        "/v1/systemone",
+        json!({
+            "model": "no-such-decision-model",
+            "state": "Customer message",
+            "questions": {
+                "angry": {"type": "noul", "instructions": "Is the customer angry?"}
+            }
+        }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+    assert_eq!(body["error"]["code"], "model_not_found");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("no-such-decision-model")
+    );
+
+    scheduler.shutdown().await.unwrap();
+    drop((fake_a, fake_b));
+}
+
+#[tokio::test]
+async fn systemone_backend_failure_surfaces_as_502() {
+    let (server, scheduler, fake_a, fake_b) = endpoint_server().await;
+    fake_a.set_systemone_failing(true);
+    let (status, body, _) = post_json(
+        server,
+        "/v1/systemone",
+        json!({
+            "model": "model-dec",
+            "state": "Customer message",
+            "questions": {
+                "angry": {"type": "noul", "instructions": "Is the customer angry?"}
+            }
+        }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(body["error"]["type"], "server_error");
+    assert_eq!(body["error"]["code"], "backend_error");
+    assert!(
+        body["error"]["message"].as_str().unwrap().contains("500"),
+        "body: {body}"
+    );
+
+    scheduler.shutdown().await.unwrap();
+    drop((fake_a, fake_b));
+}
+
+#[tokio::test]
 async fn models_list_and_get_agree_on_shape() {
     let (server, scheduler, fake_a, fake_b) = endpoint_server().await;
 
@@ -224,7 +432,12 @@ async fn models_list_filters_by_kind_query_param() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(model_ids(&only_emb), vec!["model-emb"]);
 
-    // Comma-separated and repeated forms both select multiple kinds.
+    let (status, only_dec) = get_json(server.clone(), "/v1/models?kind=decision").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(model_ids(&only_dec), vec!["model-dec"]);
+
+    // Comma-separated and repeated forms both select multiple kinds, and
+    // decision models are never clubbed into chat.
     for path in [
         "/v1/models?kind=chat,embedding",
         "/v1/models?kind=chat&kind=embedding",
@@ -235,6 +448,7 @@ async fn models_list_filters_by_kind_query_param() {
         assert!(ids.contains(&"model-a".to_string()), "{path}: {ids:?}");
         assert!(ids.contains(&"model-b".to_string()), "{path}: {ids:?}");
         assert!(ids.contains(&"model-emb".to_string()), "{path}: {ids:?}");
+        assert!(!ids.contains(&"model-dec".to_string()), "{path}: {ids:?}");
     }
 
     // `all` (the Swagger dropdown's first option) disables filtering.
@@ -244,6 +458,7 @@ async fn models_list_filters_by_kind_query_param() {
     assert!(ids.contains(&"model-a".to_string()), "{ids:?}");
     assert!(ids.contains(&"model-b".to_string()), "{ids:?}");
     assert!(ids.contains(&"model-emb".to_string()), "{ids:?}");
+    assert!(ids.contains(&"model-dec".to_string()), "{ids:?}");
 
     scheduler.shutdown().await.unwrap();
     drop((fake_a, fake_b));

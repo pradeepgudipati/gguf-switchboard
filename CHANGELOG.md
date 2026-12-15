@@ -4,6 +4,7 @@ Release notes for each version live in [`releases/`](releases/) and on [GitHub R
 
 ## Unreleased
 
+- **SystemOne endpoint conformance** — `tests/conformance_endpoints.rs` now pins `POST /v1/systemone`: passthrough of state/questions/images/extra fields, model-id rewrite, usage recording, decision-only kind guard, empty-question 400, unknown-model 404, and backend-failure 502.
 - **Deploy ships current console pages** — `deploy.sh` rebuilds the embedded Swagger UI files when `swagger-ui-overrides/` changes; incremental builds used to keep serving the old ones.
 - **Metrics page** — `/swagger-ui/metrics.html` charts tokens, tokens/s and error rate over 1 hour to 30 days, with p95 latency and a per-model table. Backed by the new `GET /v1/metrics/summary` and `GET /v1/metrics/series`; HTTP outcomes of inference requests are now stored in SQLite for 30 days. `/v1/usage` is unchanged.
 - **CPU-only hosts** — detected instead of assuming a 12 GB GPU: `-ngl 0`, and embedding/reranker context sized from system RAM.

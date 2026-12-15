@@ -18,6 +18,7 @@ pub struct FakeLlamaServer {
     pub health_url: String,
     pub backend_url: String,
     pub healthy: Arc<AtomicBool>,
+    pub fail_systemone: Arc<AtomicBool>,
     pub requests: Arc<Mutex<Vec<serde_json::Value>>>,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<()>,
@@ -27,8 +28,11 @@ impl FakeLlamaServer {
     pub async fn start() -> Self {
         let healthy = Arc::new(AtomicBool::new(true));
         let healthy_check = Arc::clone(&healthy);
+        let fail_systemone = Arc::new(AtomicBool::new(false));
+        let systemone_failing = Arc::clone(&fail_systemone);
         let requests = Arc::new(Mutex::new(Vec::new()));
         let captured_requests = Arc::clone(&requests);
+        let captured_systemone_requests = Arc::clone(&requests);
         let app = Router::new()
             .route(
                 "/health",
@@ -186,6 +190,45 @@ impl FakeLlamaServer {
                 }),
             )
             .route(
+                "/v1/systemone",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let captured_systemone_requests = Arc::clone(&captured_systemone_requests);
+                    let systemone_failing = Arc::clone(&systemone_failing);
+                    async move {
+                        if systemone_failing.load(Ordering::SeqCst) {
+                            return (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                Json(json!({ "error": "systemone backend down" })),
+                            )
+                                .into_response();
+                        }
+                        captured_systemone_requests.lock().unwrap().push(body);
+                        Json(json!({
+                            "model": "backend-decision-model",
+                            "answers": {
+                                "route": {
+                                    "type": "choice",
+                                    "choice": "billing",
+                                    "probabilities": {
+                                        "billing": 0.9,
+                                        "shipping": 0.1
+                                    }
+                                },
+                                "angry": {
+                                    "type": "noul",
+                                    "noul": 0.8208
+                                }
+                            },
+                            "usage": {
+                                "input_tokens": 130,
+                                "output_tokens": 0
+                            }
+                        }))
+                        .into_response()
+                    }
+                }),
+            )
+            .route(
                 "/v1/embeddings",
                 post(move |Json(body): Json<serde_json::Value>| async move {
                     let count = body["input"]
@@ -233,6 +276,7 @@ impl FakeLlamaServer {
             health_url,
             backend_url,
             healthy,
+            fail_systemone,
             requests,
             shutdown: Some(shutdown),
             task,
@@ -241,6 +285,10 @@ impl FakeLlamaServer {
 
     pub fn set_healthy(&self, healthy: bool) {
         self.healthy.store(healthy, Ordering::SeqCst);
+    }
+
+    pub fn set_systemone_failing(&self, failing: bool) {
+        self.fail_systemone.store(failing, Ordering::SeqCst);
     }
 }
 
@@ -321,6 +369,15 @@ args = ["3600"]
 backend_url = "{a_backend}"
 health_url = "{a_health}"
 kind = "embedding"
+
+[models.model-dec]
+backend = "llama.cpp"
+display_name = "Decision Model"
+command = "sleep"
+args = ["3600"]
+backend_url = "{a_backend}"
+health_url = "{a_health}"
+kind = "decision"
 "#,
         extra_toml = extra_toml,
         a_backend = fake_a.backend_url,
