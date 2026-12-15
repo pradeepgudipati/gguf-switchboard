@@ -1133,6 +1133,27 @@ fn file_dedupe_key(file: &str) -> String {
         .unwrap_or_else(|| file.to_ascii_lowercase())
 }
 
+/// Find the registry entry whose GGUF source is `path`.
+///
+/// Registry scans rewrite `file` to an absolute path when multiple model
+/// directories are configured, while `models pull` stores a basename. Match
+/// by resolved path so a repeat pull recognizes the existing registration
+/// instead of creating a duplicate `-2` alias that the next refresh collapses.
+pub(crate) fn find_gguf_entry_by_path<'a>(
+    registry: &'a ModelsRegistry,
+    models_dirs: &[PathBuf],
+    path: &Path,
+) -> Option<&'a RegistryEntry> {
+    let path_str = path.to_string_lossy();
+    let key = normalize_file_key(models_dirs, &path_str);
+    let basename = file_dedupe_key(&path_str);
+    registry.models.iter().find(|entry| {
+        !entry.file.is_empty()
+            && (normalize_file_key(models_dirs, &entry.file) == key
+                || file_dedupe_key(&entry.file) == basename)
+    })
+}
+
 fn assign_consecutive_ports(
     entries: &mut [RegistryEntry],
     base_port: u16,
@@ -4436,6 +4457,47 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].display_name.as_deref(), Some("First"));
         assert!(entries[0].priority);
+    }
+
+    #[test]
+    fn find_gguf_entry_matches_absolute_registry_path_from_basename_pull() {
+        let dir = tempfile::tempdir().unwrap();
+        let models_dir = dir.path().join("models");
+        let vllm_dir = dir.path().join("vllm-models");
+        std::fs::create_dir_all(&models_dir).unwrap();
+        std::fs::create_dir_all(&vllm_dir).unwrap();
+        let model_path = models_dir.join("Model-Q4_K_M.gguf");
+        std::fs::write(&model_path, b"stub").unwrap();
+
+        let dirs = vec![models_dir.clone(), vllm_dir];
+        let registry = ModelsRegistry {
+            auto_discover: true,
+            models: vec![RegistryEntry {
+                alias: "model".to_string(),
+                file: model_path.to_string_lossy().into_owned(),
+                enabled: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let found = find_gguf_entry_by_path(&registry, &dirs, &model_path).unwrap();
+        assert_eq!(found.alias, "model");
+
+        // The refresh-stored absolute path is the same file as a basename
+        // reference under the configured models dir.
+        let basename_path = Path::new("Model-Q4_K_M.gguf");
+        let relative_registry = ModelsRegistry {
+            models: vec![RegistryEntry {
+                alias: "model".to_string(),
+                file: basename_path.to_string_lossy().into_owned(),
+                enabled: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let found = find_gguf_entry_by_path(&relative_registry, &dirs, &model_path).unwrap();
+        assert_eq!(found.alias, "model");
     }
 
     #[test]

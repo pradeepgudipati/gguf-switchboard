@@ -1265,8 +1265,16 @@ pub async fn cmd_pull(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
 
     let kind = infer_kind_from_filename(&selected.entries[0].path);
 
-    // Check if file is already registered.
-    if let Some(existing) = registry.models.iter().find(|e| e.file == file_ref) {
+    // Check if file is already registered. Compare resolved paths, not raw
+    // strings: a server rescan rewrites `file` to an absolute path when
+    // multiple model directories exist, while a pull knows the basename.
+    let mut model_dirs = super::models_registry::parse_models_dirs(&registry.defaults.models_dir);
+    if !model_dirs.iter().any(|dir| dir == &dest_dir) {
+        model_dirs.push(dest_dir.clone());
+    }
+    if let Some(existing) =
+        super::models_registry::find_gguf_entry_by_path(&registry, &model_dirs, &downloaded)
+    {
         let registered_alias = existing.alias.clone();
         println!("✓ Already registered as: {registered_alias}");
         let refreshed = refresh_after_pull().await;
