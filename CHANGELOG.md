@@ -2,18 +2,20 @@
 
 Release notes for each version live in [`releases/`](releases/) and on [GitHub Releases](https://github.com/pradeepgudipati/gguf-switchboard/releases). Edit the matching `releases/vX.Y.Z.md` before tagging; CI publishes that file to the release page.
 
-## Unreleased
+## [v0.3.0](https://github.com/pradeepgudipati/gguf-switchboard/releases/tag/v0.3.0) — 2026-12-15
 
 - **SystemOne endpoint conformance** — `tests/conformance_endpoints.rs` now pins `POST /v1/systemone`: passthrough of state/questions/images/extra fields, model-id rewrite, usage recording, decision-only kind guard, empty-question 400, unknown-model 404, and backend-failure 502.
 - **Deploy ships current console pages** — `deploy.sh` rebuilds the embedded Swagger UI files when `swagger-ui-overrides/` changes; incremental builds used to keep serving the old ones.
 - **Metrics page** — `/swagger-ui/metrics.html` charts tokens, tokens/s and error rate over 1 hour to 30 days, with p95 latency and a per-model table. Backed by the new `GET /v1/metrics/summary` and `GET /v1/metrics/series`; HTTP outcomes of inference requests are now stored in SQLite for 30 days. `/v1/usage` is unchanged.
 - **CPU-only hosts** — detected instead of assuming a 12 GB GPU: `-ngl 0`, and embedding/reranker context sized from system RAM.
-
+- **Unsloth `UD-*` quants and split GGUFs** — `models search` / `models pull` recognize Unsloth Dynamic labels (`UD-Q4_K_M`, `UD-Q5_K_M`, `UD-Q4_K_XL`, etc.), sum complete split-shard sets for fit scoring and downloads, and strip `UD-` / shard suffixes from aliases. HF tree listing is recursive with pagination, so nested quant folders are visible; `ggs models files` and `ggs models search files` group split shards and separate MTP/dflash draft heads. Fit planning sums complete shard sets instead of reading only shard 1.
+- **Per-GPU multi-GPU fit budgets** — the fit planner plans against each GPU's free VRAM instead of one summed pool, with per-GPU tensor splits and fallback when a card is too full.
+- **vLLM multimodal processor configs** — `models pull vllm` now downloads multimodal processor files/configs needed by vision-language safetensors models.
+- **Logging and request visibility** — JSON access/failure logs, daily rotated log files with retention, and self-healing log directories.
 - `[[models]].kv_cache_type` is now applied to llama.cpp launches; a `[defaults] context_size` other than 16384 caps automatic context sizing.
-
 - **VRAM is detected** — `vram_gb` is now an optional override; unset means the sum of all GPUs. `deploy.sh` stops writing `vram_gb`/`context_size`, and removes the values it wrote earlier. A `vram_gb` cap applies to the fit planner too (vLLM never below half of physical VRAM).
 - **Fit planner on by default** — context is sized to free VRAM; a load that does not fit is reduced in three levels, and reductions are no longer written to `models.toml`. `[fit] enabled = false` turns it off. Chat profiles are no longer cached, and `ggs models pull` no longer pins `context_size`, `ngl` or split flags. Hosts with no detected GPU and no `vram_gb` keep their configured layout. `deploy.sh` removes an unannotated `vram_gb = 12`; comment the line to keep it as a deliberate cap.
-- **MTP** — GGUFs with a drafting head get `mtp = true` at registration (`mtp = false` disables).
+- **MTP** — GGUFs with a drafting head get `mtp = true` at registration (`mtp = false` disables) and launch with llama.cpp self-speculation (`--spec-type draft-mtp`), with a one-time retry without MTP if the backend rejects it.
 - **Visibility and errors** — per-model tokens/s, draft acceptance, context and VRAM on `/metrics`; context overflow returns `400` instead of `502`.
 - **KV-cache preflight** — new `[kv_preflight]` section checks each request against the loaded model's slot. The default `mode = "warn"` only logs and counts; `mode = "reject"` returns `400 context_length_exceeded` once the backend's tokenizer confirms the overflow.
 
