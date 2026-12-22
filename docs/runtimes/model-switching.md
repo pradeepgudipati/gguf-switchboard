@@ -44,11 +44,12 @@ If the new model fails to load:
 
 ## Priority model warm-up
 
-After `idle_timeout` seconds with no requests, the priority model auto-loads:
+By default (`priority_autoload = false`), the loaded model stays resident until a request names a different model. Enable idle priority warm-up to load the priority model at startup and again after `idle_timeout` seconds with no requests:
 
 ```toml
 # config.toml
 idle_timeout = 600
+priority_autoload = true
 ```
 
 ```toml
@@ -58,7 +59,7 @@ alias = "qwen3.5-9b"
 priority = true
 ```
 
-Only one model should have `priority = true`. If multiple are set, the runtime keeps the first and clears the rest with a warning.
+Only one model should have `priority = true`. If multiple are set, the runtime keeps the first and clears the rest with a warning. After a failed priority load, reloads are skipped for `priority_load_cooldown_secs` (default `300`).
 
 ## Switch strategies
 
@@ -94,8 +95,9 @@ switch_strategy = "unload_first"
 
 | Parameter | Description | Default |
 |-----------|-------------|---------|
-| `idle_timeout` | Seconds before priority model warms up | 600 |
-| `switch_drain_timeout_secs` | Max seconds to drain in-flight requests | 30 |
+| `idle_timeout` | Seconds before priority model warms up (only when `priority_autoload = true`) | 600 |
+| `priority_autoload` | Auto-load the `priority = true` model at startup and after idle timeout | false |
+| `switch_drain_timeout_secs` | Max seconds to drain in-flight requests | 120 |
 | `switch_strategy` | "unload_first" or "load_first" | "unload_first" |
 
 ## Monitoring switches

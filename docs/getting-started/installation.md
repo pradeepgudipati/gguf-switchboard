@@ -8,19 +8,19 @@ Platform-specific installation guides for GGUF Switchboard.
 
 Linux with NVIDIA/CUDA is the primary deployment target.
 
-See [Linux Installation](linux.md) for detailed instructions.
+See [Linux Installation](../deployment/linux.md) for detailed instructions.
 
 ## macOS
 
 Build from source with Apple Metal support.
 
-See [macOS Installation](macos.md) for detailed instructions.
+See [macOS Installation](../deployment/macos.md) for detailed instructions.
 
 ## Windows
 
 Run via WSL2 with NVIDIA CUDA support.
 
-See [Windows Installation](windows.md) for detailed instructions.
+See [Windows Installation](../deployment/windows.md) for detailed instructions.
 
 ## Prebuilt binaries
 
@@ -42,4 +42,5 @@ sudo mv gguf-switchboard-linux-amd64 /usr/local/bin/gguf-switchboard
 
 ```bash
 gguf-switchboard --help
+gguf-switchboard version
 ```

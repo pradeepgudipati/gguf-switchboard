@@ -183,21 +183,21 @@ gguf-switchboard models pull lmstudio-community/Qwen3.5-9B-GGUF --quant Q4_K_M -
 gguf-switchboard models pull lmstudio-community/Qwen3.5-9B-GGUF --quant Q4_K_M --no-bench
 ```
 
-`models search` scores every discovered quant against your detected RAM/VRAM and prints the fastest, most balanced, and least-lossy one separately, instead of a flat "supported: yes/no":
+`models search` scores every discovered quant against your detected RAM/VRAM and prints SUPPORTED/FIT/MODE/CONTEXT/SPEED/BALANCED/PRECISION columns:
 
 ```
 Hardware: System RAM 32.0 GiB | NVIDIA VRAM 24.0 GiB | Total 56.0 GiB
 Speed model inputs: GPU bandwidth 1008 GB/s (NVIDIA GeForce RTX 4090) | RAM bandwidth 40 GB/s (assumed) | GPU efficiency 0.55 | CPU efficiency 0.35
 
-REPO                          | FILES | SIZE    | FIT | CONTEXT   | ARCH  | SPEED           | BALANCED               | PRECISION   | QUANT
-bartowski/Qwen3.5-9B-GGUF     |    24 | 9421 MB | 100 | 32768 tok | qwen3 | Q4_K_M ~127tok/s | Q5_K_M ~91tok/s/~98.9% | Q6_K ~99.6% | Q2_K,Q3_K_M,Q4_K_M,Q5_K_M,Q6_K,Q8_0
+REPO                          | FILES | SIZE    | SUPPORTED | FIT | MODE | CONTEXT   | ARCH  | SPEED           | BALANCED               | PRECISION   | QUANT
+bartowski/Qwen3.5-9B-GGUF     |    24 | 9421 MB | Yes       | 100 | GPU  | 32768 tok | qwen3 | Q4_K_M ~127tok/s | Q5_K_M ~91tok/s/~98.9% | Q6_K ~99.6% | Q2_K,Q3_K_M,Q4_K_M,Q5_K_M,Q6_K,Q8_0
 ...
 Try: ggs models pull bartowski/Qwen3.5-9B-GGUF --quant Q4_K_M   (fastest, ~127 tok/s est.)
      ggs models pull bartowski/Qwen3.5-9B-GGUF --quant Q5_K_M   (balanced, ~91 tok/s / ~98.9% quality est.)
      ggs models pull bartowski/Qwen3.5-9B-GGUF --quant Q6_K   (least precision loss, ~99.6% quality est.)
 ```
 
-FIT is a continuous 0–100 memory-fit score (replaces the old binary "Supported: Yes/No"). SPEED/PRECISION show whichever quant maximizes each dimension for your machine; BALANCED is the one quant that gives up the least on both instead of maxing out either extreme — see [docs/QUANT_SCORING.md](QUANT_SCORING.md) for the exact formulas, sources, and how to override RAM bandwidth (`--ram-bandwidth-gbps`) with a measured value.
+SUPPORTED is Yes when the repo is standalone-eligible with at least one fitting named quant. FIT is a continuous 0–100 memory-fit score, and MODE reports the placement of the fastest fitting quant (`GPU`, `GPU+CPU`, or `CPU`). SPEED/PRECISION show whichever quant maximizes each dimension for your machine; BALANCED picks the quant whose size sits closest to the midpoint of the fitting options (the speed/precision trade-off) - see [docs/QUANT_SCORING.md](../QUANT_SCORING.md) for the exact formulas, sources, and how to override RAM bandwidth (`--ram-bandwidth-gbps`) with a measured value.
 
 Public downloads automatically use `aria2c` when available, then verify the expected size, Hugging Face LFS checksum, and GGUF metadata before registration. If Hugging Face rejects parallel range requests, the native downloader resumes the partial file. Authenticated downloads using `HF_TOKEN`, or systems without `aria2c`, use the native downloader directly. A successful pull refreshes a running gguf-switchboard server automatically and (unless `--no-bench`) runs a short chat completion to print prompt and generation tok/s.
 
@@ -254,10 +254,16 @@ cd ~/gguf-switchboard   # or wherever you cloned
 | Pick up new GGUF files (merge registry) | `./deploy.sh --refresh-models` |
 | Copy legacy `~/models` into system models dir | `./deploy.sh --migrate-models` |
 | Live rescan while running | `curl -X POST http://localhost:9090/v1/models/refresh` (or Swagger **Rescan Models**) |
-| List models on disk | `ggs models list` |
+| List models on disk (GGUF + SafeTensors) | `ggs models list` |
 | Delete a model (files + registry entry) | `ggs models delete <name\|#>` |
 | Check whether the background service is running | `ggs status` |
 | Restart without rebuild | `ggs restart` |
+| Register unregistered files found on disk | `ggs models register [name\|#]` / `ggs models register-all` |
+| Delete unregistered duplicate copies | `ggs models clean [--yes]` |
+| Verify GGUF files are intact | `ggs check-models` |
+| Check for / apply upstream Hugging Face updates | `ggs models check-updates [--verify]` then `ggs models update <name\|#\|all> [--yes]` |
+| Save a Hugging Face token for gated models | `ggs add hf_token <token>` |
+| Print installed CLI version | `ggs version` |
 
 **Important:**
 

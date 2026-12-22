@@ -37,7 +37,7 @@ Common model loading errors and solutions.
 1. Use a smaller model or quantization
 2. Reduce context size in `models.toml`
 3. Close other GPU processes
-4. Enable ModelFitPlanner: `[fit] enabled = true`
+4. Ensure the fit planner is enabled (it is on by default): `[fit] enabled = true`
 
 ## Model failed to load
 
@@ -65,10 +65,10 @@ the load crawl past `startup_timeout`. Concrete shape on an RTX 3060 12 GB
 (~6.7 GB free): a 5.4 GB Qwen3.5-9B with a 32K context leaves ~1.3 GB for a KV
 cache that needs far more, so the load takes 60.4s against a 60s timeout.
 
-**What the proxy does:** a health timeout now triggers the same fit-reduction
-retry as an OOM (context first, then `-ngl`), instead of rolling straight back
-to the previous model. The reduced profile is persisted to `models.toml` /
-`model-profiles.json` so the next load starts small.
+**What the proxy does:** with the default fit planner on, a health timeout
+triggers the reduction ladder (context first, then KV quantization and `-ngl`)
+and retries instead of rolling straight back to the previous model. Reduced
+loads report `reduced: true` on `/status`; the next load plans full size again.
 
 **Immediate workaround** (before the retry lands you a small profile, or if
 you want to pin it yourself):
@@ -126,7 +126,7 @@ llama-server --version
 
 1. Reduce context size in `models.toml`
 2. Use a smaller model
-3. Enable ModelFitPlanner for automatic fallback
+3. Rely on the on-by-default ModelFitPlanner for automatic fallback
 
 ## See also
 

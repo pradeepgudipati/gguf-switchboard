@@ -62,6 +62,14 @@ This command:
 
 A successful pull refreshes a running gguf-switchboard server automatically.
 
+To check installed models for upstream changes and replace them safely, and to verify local GGUF integrity:
+
+```bash
+ggs models check-updates [--verify]
+ggs models update <name|#|all> [--yes]
+ggs check-models /var/lib/gguf-switchboard/models
+```
+
 ## Model configuration
 
 After pulling, the model is automatically configured in `models.toml`:

@@ -42,7 +42,7 @@ The ModelFitPlanner (on by default, `[fit]` section in `config.toml`) plans llam
 
 - Before every model load, inspects GPU topology / free VRAM, model metadata, and requested context
 - Produces a safe launch profile (context size, nGL, split mode, KV cache type)
-- Caches known-good profiles to `model-profiles.json`
+- Caches known-good profiles for embedding and reranker models to `model-profiles.json`; chat models are planned afresh
 
 ### Configuration
 
@@ -71,24 +71,28 @@ Embedding and reranker profiles are cached to `model-profiles.json`. Chat models
 
 ## Memory-pressure eviction
 
-A system memory-pressure monitor unloads the resident model past a critical threshold:
+A system memory-pressure monitor checks RAM usage every `memory_check_interval_secs` (default 30), logs a warning past `memory_warning_threshold` (default 85%), and unloads the resident model past `memory_critical_threshold` (default 95%):
 
 ```toml
 # config.toml
-[eviction]
-memory_usage_threshold = 90
+memory_warning_threshold = 85
+memory_critical_threshold = 95
+memory_check_interval_secs = 30
 ```
 
 ## Configuration reference
 
 | Parameter | Description | Default |
 |-----------|-------------|---------|
-| `vram_gb` | Override of detected VRAM in GB | detected |
+| `vram_gb` | Override of detected VRAM in GB | detected (sum of GPUs, fallback 12) |
 | `auto_ngl` | Auto-pick GPU layers | false |
 | `fit.enabled` | Enable ModelFitPlanner | true |
 | `fit.vram_reserve_mb` | Per-GPU VRAM reserved for system/KV | 2048 |
 | `fit.max_attempts` | Max OOM fallback attempts | 5 |
 | `fit.cache_profiles` | Cache embedding/reranker profiles | true |
+| `memory_warning_threshold` | RAM usage % that logs a warning | 85 |
+| `memory_critical_threshold` | RAM usage % that unloads the resident model | 95 |
+| `memory_check_interval_secs` | Seconds between RAM pressure checks | 30 |
 
 ## See also
 

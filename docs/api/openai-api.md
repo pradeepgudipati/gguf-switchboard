@@ -57,6 +57,71 @@ curl http://localhost:9090/v1/chat/completions \
     }'
 ```
 
+The backend is always asked for `stream_options.include_usage`; the terminal usage chunk is recorded to SQLite (so `/v1/usage`, `/v1/models/{id}/throughput`, and `/metrics` see streamed requests) and forwarded to the client. See [Anthropic API](anthropic-api.md) and [Compatibility](../COMPATIBILITY.md) for endpoint coverage.
+
+## Rerank
+
+Requires a model with `kind = "reranker"` (for example a cross-encoder like `qwen3-reranker-0.6b`).
+
+```bash
+curl http://localhost:9090/v1/rerank \
+  -H "Content-Type: application/json" \
+  -d '{
+        "model": "qwen3-reranker-0.6b.q8-0",
+        "query": "What is the capital of France?",
+        "documents": [
+          "Paris is the capital of France.",
+          "Berlin is the capital of Germany.",
+          "The Eiffel Tower is in Paris."
+        ],
+        "top_n": 2,
+        "return_documents": true
+      }'
+```
+
+Request fields: `model`, `query`, `documents` (array of strings), optional `top_n`, and `return_documents` (default `false`). Response:
+
+```json
+{
+  "model": "qwen3-reranker-0.6b.q8-0",
+  "object": "list",
+  "results": [
+    {"index": 0, "relevance_score": 0.98, "document": "Paris is the capital of France."},
+    {"index": 2, "relevance_score": 0.71, "document": "The Eiffel Tower is in Paris."}
+  ],
+  "usage": {"prompt_tokens": 42, "total_tokens": 42}
+}
+```
+
+## SystemOne decision models
+
+`POST /v1/systemone` serves models with `kind = "decision"` (for example Bespoke-Nimble). Decision models do not generate text: they read a `state` once and score typed `questions` in a single forward pass. The request is proxied to llama-server; streaming is not supported.
+
+```bash
+curl http://localhost:9090/v1/systemone \
+  -H "Content-Type: application/json" \
+  -d '{
+        "model": "bespoke-nimble-9b-v3",
+        "state": "Customer message: I was charged twice for my order last week and nobody has replied.",
+        "questions": {
+          "route": {
+            "type": "choice",
+            "instructions": "Which team should handle this?",
+            "criteria": {
+              "billing": "payments, charges, refunds, invoices",
+              "shipping": "delivery, tracking, lost or late parcels",
+              "technical": "bugs, errors, login problems"
+            }
+          },
+          "angry": {"type": "noul", "instructions": "Is the customer angry?"}
+        }
+      }'
+```
+
+- Request fields: `model`, `state` (text, JSON object, or chat-message list), `questions` (named map of `choice`, `score`, or `noul` questions, each with `instructions` and optional `criteria`), optional `images` and `files` (data URLs for vision-capable decision models). Other fields are passed through.
+- Response fields: `model`, `answers` (per-question objects such as `choice` + `probabilities`, `score` + `legend`, or `noul`, with `type` and `confidence`), and `usage` (`input_tokens`, `output_tokens` — always 0).
+- Errors: `400` for missing/empty `questions`, `404` for an unknown model or a non-decision model, `502` when the backend fails.
+
 ## Text Completions
 
 ```bash
@@ -130,40 +195,64 @@ Function tools are translated to/from Chat Completions format. Function calls ar
 ### List models
 
 ```bash
-# OpenAI-compatible model list (enabled models only)
+# OpenAI-compatible model list (enabled models only); includes kind and tokens_per_sec
 curl http://localhost:9090/v1/models
 
-# Portable registry JSON (all entries, with kind/tags)
+# Filter by kind: all (default) | chat | coder | vision | decision | embedding | reranker
+curl "http://localhost:9090/v1/models?kind=chat"
+curl "http://localhost:9090/v1/models?kind=chat,embedding"
+curl "http://localhost:9090/v1/models?kind=embedding&kind=reranker"
+
+# Portable registry JSON (all entries, with kind/tags, registry.json)
 curl http://localhost:9090/v1/models/registry.json
 ```
 
 ### Individual model info
 
 ```bash
-# Get detailed info for a specific model (includes tools_verified)
+# Get detailed info for a specific model (includes tools_verified and tokens_per_sec)
 curl http://localhost:9090/v1/models/gemma-4-e4b
 
-# Get runtime profile (effective context_size, ngl, split_mode, kv_cache_type, profile_source)
+# Get runtime profile (effective context, GPU layers, split, KV cache types, batch sizes)
 curl http://localhost:9090/v1/models/gemma-4-e4b/runtime
+
+# Throughput history: median tok/s over the last N days (default 7, max 90) plus daily trend
+curl "http://localhost:9090/v1/models/gemma-4-e4b/throughput?days=30"
 ```
 
-The `/v1/models/{model_id}` endpoint returns the model's `tools_verified` field — `true` if a real tool call succeeded at load time, `false` if the probe failed, `null` if not yet probed.
+The `/v1/models/{model_id}` endpoint returns the model's `tools_verified` field — `true` if a real tool call succeeded at load time, `false` if the probe failed, `null` if not yet probed — and `tokens_per_sec` from recent measured usage when available.
+
+The `/v1/models/{model_id}/throughput` endpoint returns:
+
+```json
+{
+  "model": "gemma-4-e4b",
+  "window_days": 30,
+  "tokens_per_sec": 42.7,
+  "samples": 18,
+  "trend": [{"day": "2026-12-17", "tokens_per_sec": 43.1, "samples": 3}]
+}
+```
 
 The `/v1/models/{model_id}/runtime` endpoint returns the `RuntimeProfileInfo` with the effective launch parameters:
 
 ```json
 {
-    "context_size": 32768,
-    "ngl": 40,
-    "split_mode": "layer",
-    "kv_cache_type": "q8_0",
-    "batch_size": null,
-    "ubatch_size": null,
-    "profile_source": "fit_planner"
+  "effective_context": 32768,
+  "gpu_layers": 40,
+  "split_mode": "layer",
+  "tensor_split": null,
+  "cache_type_k": "q8_0",
+  "cache_type_v": "q8_0",
+  "batch_size": null,
+  "ubatch_size": null,
+  "embedding_concurrency": null,
+  "reason": "fit planner",
+  "profile_source": "auto-fit"
 }
 ```
 
-`profile_source` indicates where the launch parameters came from: `"fit_planner"`, `"config"`, `"registry"`, or `"fallback"`.
+`profile_source` indicates where the launch parameters came from: `"auto-fit"`, `"auto-fit-reduced"`, `"cached"`, or `"manual"`.
 
 ### Hot-reload model registry
 
@@ -176,6 +265,35 @@ curl -X POST http://localhost:9090/v1/models/refresh
 This re-scans the configured `models_dir`, merges new discoveries with the existing registry, syncs HF metadata, and updates the running model list. Also available in Swagger UI as **Rescan Models**.
 
 A periodic rescan watcher runs every `models_rescan_interval_secs` (default: daily) to pick up new models automatically.
+
+## Usage and Metrics Endpoints
+
+```bash
+# Token usage history and recent summary (SQLite-backed)
+curl "http://localhost:9090/v1/usage"
+curl "http://localhost:9090/v1/usage/recent"
+
+# Rollup of tokens, throughput, error rate and latency (since=1h|24h|7d|30d, max 90d)
+curl "http://localhost:9090/v1/metrics/summary?since=24h"
+
+# Same metrics as a time series (bucket=1m|5m|1h, optional model=)
+curl "http://localhost:9090/v1/metrics/series?since=7d&bucket=1h&model=YOUR_ALIAS"
+```
+
+The built-in metrics page at **http://localhost:9090/swagger-ui/metrics.html** uses these endpoints and keeps HTTP outcomes in SQLite for 30 days across restarts. See [Usage — Metrics Page](../USAGE.md#metrics-page).
+
+## Conformance Diagnostics
+
+Tool-calling and chat-template diagnostics are exposed under `/v1/conformance/*` and in the console at **http://localhost:9090/swagger-ui/conformance.html**:
+
+- `POST /v1/conformance/inspect` — classify where a tool call landed in a response
+- `POST /v1/conformance/resolve-template` — render the model's Jinja chat template
+- `POST /v1/conformance/battery/{model_id}` — run the four-case tool-calling battery
+- `POST /v1/conformance/compare` — compare two models on the same tool-calling request
+- `GET /v1/conformance/history`, `DELETE /v1/conformance/history` — list or clear saved runs
+- `GET /v1/conformance/history/{id}`, `DELETE /v1/conformance/history/{id}` — fetch or delete one run
+
+See [Conformance Console](../CONFORMANCE-CONSOLE.md) for the full guide.
 
 ## Health & Status
 
@@ -201,6 +319,8 @@ The model-aware NVIDIA view prints the standard `nvidia-smi` dashboard, then add
 After starting the runtime, open the interactive API docs in your browser:
 
 - **Swagger UI:** http://localhost:9090/swagger-ui/
+- **Metrics page:** http://localhost:9090/swagger-ui/metrics.html
+- **Conformance console:** http://localhost:9090/swagger-ui/conformance.html
 - **OpenAPI spec:** http://localhost:9090/api-docs/openapi.json
 - **Model registry JSON:** http://localhost:9090/v1/models/registry.json
 - **Root redirect:** http://localhost:9090/ → Swagger UI
@@ -231,6 +351,13 @@ A **Model** dropdown and **models.json** download link appear in the top bar. Th
 | `gguf_switchboard_streaming_requests` | Gauge | — | Active streaming connections |
 | `gguf_switchboard_backend_healthy` | Gauge | — | Backend health status (0/1) |
 | `gguf_switchboard_memory_usage_percent` | Gauge | — | System RAM usage |
+| `gguf_switchboard_embedding_queue_depth` | Gauge | — | Embedding requests queued waiting for the active model |
+| `gguf_switchboard_embedding_queue_rejected_total` | Counter | — | Embedding requests rejected with `429` after `queue_timeout_secs` |
+| `gguf_switchboard_embedding_queue_wait_seconds` | Histogram | — | Time embedding requests spent waiting in the queue |
+| `gguf_model_tokens_per_second` | Gauge | `model` | Generation speed of the last request for each model |
+| `gguf_model_draft_acceptance_ratio` | Gauge | `model` | Speculative/MTP draft acceptance ratio of the last request |
+| `gguf_model_context_size` | Gauge | `model` | Context size of the loaded model (fit-planner loads) |
+| `gguf_model_vram_used_mb` | Gauge | `model` | VRAM in use across GPUs after the model loaded |
 | `gguf_switchboard_kv_slot_capacity_tokens` | Gauge | `model` | Tokens one request can hold in the loaded model's KV cache |
 | `gguf_switchboard_kv_inflight_tokens` | Gauge | `model` | Estimated tokens (prompt + `max_tokens`) of requests in flight |
 | `gguf_switchboard_kv_preflight_total` | Counter | `model`, `result=ok\|tight\|output_overflow\|prompt_overflow\|rejected\|unchecked` | [KV-cache preflight](../getting-started/configuration.md#kv-cache-preflight) outcomes |

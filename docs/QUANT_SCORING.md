@@ -186,12 +186,13 @@ inputs, then an aligned table with these columns:
 | `REPO` | Hugging Face repository id |
 | `FILES` | Number of `.gguf` files in the repo |
 | `SIZE` | Total size of all standalone GGUF files |
+| `SUPPORTED` | `Yes` when the repo is standalone-eligible and at least one named quant fits capacity; otherwise `No` |
 | `FIT` | 0–100 memory-fit score for combined RAM + all GPU VRAM (100 = comfortable headroom; 0 = doesn't fit) |
 | `MODE` | Placement of the fastest fitting quant: `GPU`, `GPU+CPU`, or `CPU` |
 | `CONTEXT` | Maximum context window from GGUF metadata |
 | `ARCH` | Model architecture from GGUF metadata |
 | `SPEED` | Fastest quant with estimated tok/s (e.g. `Q4_K_M ~127tok/s`) |
-| `BALANCED` | Middle-ground quant with tok/s and quality % (e.g. `Q5_K_M ~91tok/s/~98.9%`) |
+| `BALANCED` | Quant at the size midpoint of fitting options (speed/precision trade-off) (e.g. `Q5_K_M ~91tok/s/~98.9%`) |
 | `PRECISION` | Least-lossy quant with quality % (e.g. `Q6_K ~99.6%`) |
 | `QUANT` | All fitting quants ordered from smallest to largest |
 
@@ -200,6 +201,8 @@ The footer legend explains each column in plain language:
 ```
 FIT: 0-100 memory-fit score for RAM+all GPU VRAM combined (100 = comfortable headroom; 0 = does not fit). MODE: placement of the fastest fitting quant — GPU, GPU+CPU, or CPU — using all usable GPU VRAM. SPEED/PRECISION: the quant that maximizes each — tok/s from a memory-bandwidth model (verify against `llama-bench` on your machine), quality % from published per-quant perplexity measurements ("~" = extrapolated, not directly measured for this architecture). BALANCED: the quant with the best average of speed and quality, both normalized to this model's own quant options — a middle ground when you don't want either extreme. See docs/QUANT_SCORING.md for methodology and sources; override RAM bandwidth with --ram-bandwidth-gbps if you've measured your own.
 ```
+
+Note: the footer legend printed by `models search` currently describes BALANCED as an average of normalized speed and quality; the selection implemented in `balanced_quant` is the size-midpoint rule above.
 
 The `"~"` prefix on SPEED and PRECISION values means the estimate is
 extrapolated, not directly measured for that architecture. The `Try:` lines
@@ -212,11 +215,7 @@ Try: ggs models pull bartowski/Qwen3.5-9B-GGUF --quant Q4_K_M   (fastest, ~127 t
      ggs models pull bartowski/Qwen3.5-9B-GGUF --quant Q6_K   (least precision loss, ~99.6% quality est.)
 ```
 
-When a repo has FIT=0 (doesn't fit RAM+VRAM), SPEED/BALANCED/PRECISION show
-`-` and QUANT is empty — the repo is listed but no recommendations are made.
-Auxiliary speculative-decoding drafters require a separate target model, so
-they show FIT=0 and all recommendation columns as `-` even when they fit
-memory, because they cannot be loaded standalone.
+When a repo has SUPPORTED=No (FIT=0: doesn't fit RAM+VRAM, no fitting named quant, or an auxiliary-only repo), SPEED/BALANCED/PRECISION show `-` and QUANT is empty — the repo is listed but no recommendations are made. Auxiliary speculative-decoding drafters require a separate target model, so they show SUPPORTED=No and nothing in the recommendation columns even when they fit memory, because they cannot be loaded standalone.
 
 ## What this deliberately does not do
 

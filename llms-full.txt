@@ -15,10 +15,11 @@ GGUF via llama.cpp, SafeTensors via vLLM.
 - **One machine, many models, one API** — run multiple local AI models through a single OpenAI-compatible endpoint
 - **GGUF via llama.cpp** — quantized models for constrained VRAM, CPU/GPU offloading, broad hardware compatibility
 - **SafeTensors via vLLM** — Hugging Face models for higher-throughput GPU inference, modern architectures
-- **Automatic model switching** — request-driven single-slot switching with drain, rollback, and idle priority warm-up
+- **Automatic model switching** — request-driven single-slot switching with drain, rollback, and opt-in idle priority warm-up (`priority_autoload = true`)
 - **Hardware-aware search** — `ggs models search` scores every quant against detected hardware
-- **VRAM-aware execution** — ModelFitPlanner, bounded OOM fallback, auto GPU layer selection
+- **VRAM-aware execution** — ModelFitPlanner on by default, bounded OOM/health-timeout fallback, auto GPU layer selection, MTP self-speculation on GGUFs with drafting heads
 - **Memory-pressure eviction** — monitors system RAM and unloads at critical threshold
+- **Broad API surface** — OpenAI Chat/Completions/Embeddings/Responses, Anthropic Messages, rerank, audio, SystemOne decision models, metrics, and a conformance console
 
 ## Model Runtimes
 
@@ -38,17 +39,25 @@ GGUF via llama.cpp, SafeTensors via vLLM.
 ## CLI Commands
 
 ```bash
-ggs serve                              # Start the server
+ggs config.toml                        # Start the server (reads config.toml)
 ggs version                            # Show version
 ggs models search <query>              # Search GGUF/llama.cpp models
 ggs models search vllm <query>         # Search SafeTensors/vLLM models
 ggs models pull <repo-id> --quant Q4_K_M  # Download and register a GGUF model
 ggs models pull vllm <repo-id>         # Download and register a vLLM model
 ggs models list                        # List models on disk
+ggs models register [name|#]           # Register unregistered GGUF files
+ggs models register-all                # Register everything unregistered (GGUF + SafeTensors)
+ggs models clean [--yes]               # Delete unregistered duplicate copies
 ggs models delete <name|#>             # Delete a model
+ggs models check-updates [--verify]    # Check installed models against Hugging Face
+ggs models update <name|#|all> [--yes] # Replace model files with upstream versions
+ggs check-models [dir]                 # Verify GGUF files are not truncated/damaged
+ggs add hf_token <token>               # Save a Hugging Face token
 ggs status                             # Show service status
-ggs logs                               # Show service logs
+ggs logs [watch|--tail N]              # Show service logs
 ggs restart                            # Restart service
+ggs stop                               # Stop service
 ```
 
 ## API Endpoints
@@ -56,18 +65,24 @@ ggs restart                            # Restart service
 - `/v1/chat/completions` — OpenAI Chat Completions
 - `/v1/completions` — OpenAI Text Completions
 - `/v1/embeddings` — OpenAI Embeddings
+- `/v1/rerank` — Document reranking (reranker models)
 - `/v1/responses` — OpenAI Responses API
+- `/v1/systemone` — SystemOne decision-model scoring (decision models)
 - `/v1/messages` — Anthropic Messages API
-- `/v1/models` — List configured models
-- `/health` — Liveness probe
+- `/v1/models` — List configured models (`?kind=` filters by kind)
+- `/v1/models/{id}/runtime`, `/v1/models/{id}/throughput` — Runtime profile and throughput history
+- `/v1/models/refresh` — Hot-reload model registry
+- `/v1/usage`, `/v1/metrics/{summary,series}` — Usage history and metrics rollups
+- `/v1/conformance/*` — Tool-calling and chat-template diagnostics
+- `/health`, `/status` — Liveness and detailed status
 - `/metrics` — Prometheus metrics
-- `/swagger-ui/` — Interactive API explorer
+- `/swagger-ui/`, `/swagger-ui/metrics.html`, `/swagger-ui/conformance.html` — API explorer, metrics page, conformance console
 
 ## Configuration
 
 Two runtime files:
 
-- `config.toml` — server bind address, idle timeout, GPU VRAM, database path
+- `config.toml` - server bind address, idle timeout, GPU VRAM, `[fit]` planning, memory-pressure thresholds, database path
 - `models.toml` — model registry: aliases, GGUF and Safetensors sources, backend selection, priorities
 
 ## Documentation
@@ -91,10 +106,15 @@ Two runtime files:
 - [OpenAI SDK](./docs/integrations/openai-sdk.md)
 - [OpenAI API](./docs/api/openai-api.md)
 - [Anthropic API](./docs/api/anthropic-api.md)
+- [Compatibility](./docs/COMPATIBILITY.md)
+- [Usage](./docs/USAGE.md)
+- [Conformance Console](./docs/CONFORMANCE-CONSOLE.md)
 - [Architecture](./docs/architecture/overview.md)
 - [Backend Selection](./docs/architecture/backend-selection.md)
 - [Comparison](./docs/COMPARISON.md)
-- [Troubleshooting](./docs/troubleshooting/model-loading.md)
+- [Troubleshooting: Model Loading](./docs/troubleshooting/model-loading.md)
+- [Troubleshooting: Out of Memory](./docs/troubleshooting/out-of-memory.md)
+- [Troubleshooting: vLLM](./docs/troubleshooting/vllm.md)
 - [Contributing](./CONTRIBUTING.md)
 
 ## Repository

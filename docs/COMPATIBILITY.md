@@ -8,9 +8,10 @@ gguf-switchboard forwards requests to the selected llama.cpp or vLLM process. Co
 
 | Endpoint | Status | Notes |
 |----------|--------|-------|
-| `GET /v1/models` | Supported | Lists configured aliases with `kind`, `description`, `max_context_length`, `min_vram_gb`, `capabilities`, `hf_repo`, `tools_verified` |
-| `GET /v1/models/{model_id}` | Supported | Individual model info with `tools_verified` field |
-| `GET /v1/models/{model_id}/runtime` | Supported | Runtime profile: effective `context_size`, `ngl`, `split_mode`, `kv_cache_type`, `profile_source` |
+| `GET /v1/models` | Supported | Lists configured aliases with `kind`, `description`, `max_context_length`, `min_vram_gb`, `capabilities`, `hf_repo`, `tools_verified`, `tokens_per_sec`; supports `?kind=chat,embedding` filtering (`all` = no filter) |
+| `GET /v1/models/{model_id}` | Supported | Individual model info with `tools_verified` and `tokens_per_sec` |
+| `GET /v1/models/{model_id}/runtime` | Supported | Runtime profile: effective `context_size`, `gpu_layers`, `split_mode`, `tensor_split`, KV cache types, batch sizes, `profile_source` |
+| `GET /v1/models/{model_id}/throughput` | Supported | Median tok/s and per-day trendline (`?days=`, default/max 90) |
 | `GET /v1/models/registry.json` | Supported | Portable registry export |
 | `POST /v1/models/refresh` | Supported | Hot-reload model registry from disk |
 | `POST /v1/chat/completions` | Supported | Streaming and non-streaming; tool calling forwarded when model supports it |
@@ -18,13 +19,16 @@ gguf-switchboard forwards requests to the selected llama.cpp or vLLM process. Co
 | `POST /v1/embeddings` | Supported | Depends on model/backend; batch_size/ubatch_size auto-configure `-b`/`-ub` |
 | `POST /v1/rerank` | Supported | Requires a `reranker` model and a backend exposing the compatible rerank route |
 | `POST /v1/responses` | Supported | Function tools, `tool_choice`, streaming events; mapped to/from Chat Completions |
+| `POST /v1/systemone` | Supported | Requires a `decision` model; scores typed `choice`/`score`/`noul` questions against a `state` in one forward pass (non-streaming) |
 | `POST /v1/messages` | Supported | Anthropic Messages API — streaming, tool calling, content blocks translated to/from OpenAI format |
 | `POST /v1/audio/transcriptions` | Partial | Proxied when backend exposes endpoint |
 | `POST /v1/audio/speech` | Partial | Proxied when backend exposes endpoint |
-| `GET /health`, `GET /status` | Supported | Includes `llama_server_version` and `last_switch` timing |
+| `GET /health`, `GET /status` | Supported | Includes `llama_server_version`, `last_switch` timing, and `reduced` load flag |
 | `GET /metrics` | Supported | Prometheus text format |
 | `GET /v1/usage` | Supported | SQLite-backed usage history (extension) |
 | `GET /v1/usage/recent` | Supported | Recent usage summary |
+| `GET /v1/metrics/summary`, `/v1/metrics/series` | Supported | SQLite rollup and time series for tokens, speed, error rate and latency |
+| `/v1/conformance/{inspect,resolve-template,battery/{model_id},compare,history,history/{id}}` | Supported | Tool-calling and chat-template diagnostics; runs saved to `conformance.db` |
 
 ## Features
 
@@ -38,23 +42,35 @@ gguf-switchboard forwards requests to the selected llama.cpp or vLLM process. Co
 | `response_format` / JSON mode | Forwarded | Passed unchanged to the backend; llama.cpp also accepts top-level `grammar` and `json_schema`, which are forwarded too |
 | Structured outputs | Not supported | — |
 | Reasoning fields | Partial | `reasoning_content` promoted in chat types; when `max_tokens` is too low and reasoning consumes the budget, `reasoning_content` is promoted into `content` |
-| Streaming usage counts | Not supported | Usage recorded as zero for streams |
+| Streaming usage counts | Supported | Backends always receive `stream_options.include_usage`; terminal usage chunks are recorded to SQLite and forwarded to clients |
+| Per-model tokens/s & VRAM metrics | Supported | `gguf_model_tokens_per_second`, `gguf_model_draft_acceptance_ratio`, `gguf_model_context_size`, `gguf_model_vram_used_mb` |
 | Multimodal content arrays | Untested | — |
 | Logprobs | Untested | — |
 | Request cancellation | Not supported | — |
 | Batch API | Not supported | — |
 | MTP self-speculation | Supported for GGUF with a drafting head | Enabled at registration; `mtp = false` disables |
-| Context overflow | `400` | Backend message passed through |
+| Context overflow | `400` | Backend message passed through; KV preflight `mode = "reject"` also returns `400` with code `context_length_exceeded` when the prompt is confirmed not to fit |
 | Auto GPU layers (`auto_ngl`) | Supported | Opt-in: picks `-ngl` from free VRAM + GGUF size |
-| ModelFitPlanner | Supported for GGUF | On by default (`[fit]`): llama.cpp context sized from VRAM, three reduction levels, profile caching; vLLM uses a pre-launch VRAM weight-fit gate |
-| Memory-pressure eviction | Supported | Monitors system RAM; unloads at critical threshold |
-| OOM context fallback | Supported for GGUF | Auto-reduces llama.cpp `-c` on OOM-class failures down to `context_fallback_min` |
-| Idle priority model | Supported | Preferred model auto-loads after configurable idle timeout |
+| ModelFitPlanner | Supported for GGUF | On by default (`[fit]`): llama.cpp context sized from VRAM, three reduction levels, known-good profile caching for embedding/reranker models; vLLM uses a pre-launch VRAM weight-fit gate |
+| Memory-pressure eviction | Supported | Monitors system RAM (`memory_warning_threshold` / `memory_critical_threshold`); unloads at critical threshold |
+| OOM / health-timeout fallback | Supported for GGUF | Planner reduces context, KV cache and `-ngl` on OOM-class or health-timeout failures |
+| Idle priority model | Supported | Opt-in (`priority_autoload = true`): preferred model loads at startup and after `idle_timeout`; default stays on the last requested model |
 | Tool-call capability probe | Supported | `tools`-tagged models probed at load time; verdict on `tools_verified` |
 | HF metadata enrichment | Supported | Automatic sync on launch/refresh; `sync-hf-metadata` CLI |
-| Model management CLI | Supported | GGUF: `models search/files/pull`; Safetensors: `models search vllm` and `models pull vllm` |
-| Swagger UI model picker | Supported | Live model dropdown from OpenAPI spec; hides endpoints by model kind |
+| Model management CLI | Supported | GGUF: `models search/files/pull/list/register/register-all/clean/delete/check-updates/update` plus `check-models` and `add hf_token`; Safetensors: `models search vllm` and `models pull vllm` |
+| Swagger UI model picker | Supported | Live model dropdown from OpenAPI spec; hides endpoints by model kind (`chat`, `coder`, `vision`, `decision`, `embedding`, `reranker`) |
 | Known-good profile caching | Supported | Embedding/reranker load profiles cached to `model-profiles.json`; chat models are planned afresh |
+
+## Model kinds
+
+Each model has a `kind` (inferred from its alias/filename when omitted) that the kind guard enforces per endpoint:
+
+| Kind | Served by |
+|------|-----------|
+| `chat`, `coder`, `vision` | `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages` |
+| `embedding` | `/v1/embeddings` |
+| `reranker` | `/v1/rerank` |
+| `decision` | `/v1/systemone` (decision models such as Bespoke-Nimble are excluded from chat endpoints) |
 
 ## Backend and format boundaries
 

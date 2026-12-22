@@ -35,9 +35,17 @@ backend = "llama.cpp"
 
 | Parameter | Description | Default |
 |-----------|-------------|---------|
-| `context_size` | Maximum context length | 16384 |
+| `context_size` | Maximum context length (pinning it overrides fit-planner sizing) | auto from VRAM |
+| `ctx` | Context floor applied on top of sizing/fallback | none |
 | `ngl` | GPU layers to offload (999 = all) | 999 |
+| `mtp` | Multi-token prediction (`--spec-type draft-mtp`); auto-set when the GGUF has a drafting head, `false` disables | auto |
+| `chat_template_file` | Path to a Jinja chat template passed as `--chat-template-file` | embedded template |
+| `reasoning_format` | llama-server `--reasoning-format` value (`deepseek`, `none`, …) | none |
+| `kv_cache_type` | Per-model KV cache type override (`q8_0`, `q4_0`, …) | fps16/auto |
+| `batch_size` / `ubatch_size` | Logical batch (`-b`) and physical micro-batch (`-ub`); embedding models default to 2048 | llama.cpp default |
 | `extra_args` | Additional llama-server flags | [] |
+
+When a GGUF contains a drafting head, registration sets `mtp = true` and launches with `--spec-type draft-mtp --spec-draft-n-max 3 --parallel 1 -fa on`. Flags in `extra_args` win; if `llama-server` rejects MTP, the model is retried once without it.
 
 ### Context size
 

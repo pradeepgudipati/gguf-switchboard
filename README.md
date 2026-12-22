@@ -48,10 +48,10 @@ flowchart TB
 ## What makes this different
 
 1. **One API across model formats and runtimes:** GGUF through llama.cpp and Hugging Face SafeTensors through vLLM, exposed through the same OpenAI-compatible endpoint.
-2. **Request-driven model switching:** The requested model controls backend selection, with in-flight draining, failed-switch rollback, and idle priority warm-up.
-3. **VRAM-aware operation:** Hardware-aware fit planning, bounded OOM fallback, automatic GPU-layer selection, and memory-pressure eviction help a model fleet share one machine.
+2. **Request-driven model switching:** The requested model controls backend selection, with in-flight draining, failed-switch rollback, and optional idle priority warm-up (`priority_autoload = false` by default).
+3. **VRAM-aware operation:** On-by-default hardware-aware fit planning, bounded OOM fallback, automatic GPU-layer selection, memory-pressure eviction, and MTP self-speculation when a GGUF has a drafting head help a model fleet share one machine.
 4. **Hardware-aware Hugging Face search:** `ggs models search` scores available quantizations against detected hardware for fit, speed, balance, and precision.
-5. **Broad client compatibility:** Chat Completions, Completions, Embeddings, Responses, Rerank, Audio, and Anthropic Messages support coding tools, agents, and OpenAI-compatible SDKs.
+5. **Broad client compatibility:** Chat Completions, Completions, Embeddings, Responses, Rerank, Audio, SystemOne decision models, and Anthropic Messages support coding tools, agents, and OpenAI-compatible SDKs, with a built-in conformance console for tool-calling diagnostics.
 
 ## Quick Start
 
@@ -127,15 +127,19 @@ ggs models search "Qwen 7B"
 ggs models search vllm "Qwen3.5-9B-AWQ"
 ```
 
-Example output:
+Example output (`models search`):
 
 ```
-REPO                                               | BACKEND  |     SIZE | FIT | QUANT       | SPEED
-bartowski/Qwen3.5-9B-GGUF                          | llama.cpp|  6.2 GB  | 100 | Q4_K_M      | ~127 tok/s
-Qwen/Qwen2.5-7B-Instruct-AWQ                       | vLLM     |  8.4 GB  | 100 | AWQ         | fast
+Hardware: System RAM 32.0 GiB | NVIDIA VRAM 24.0 GiB | Total 56.0 GiB
+Speed model inputs: GPU bandwidth 1008 GB/s (NVIDIA GeForce RTX 4090) | RAM bandwidth 40 GB/s (assumed) | GPU efficiency 0.55 | CPU efficiency 0.35
+
+REPO                                               | FILES |     SIZE | SUPPORTED | FIT | MODE | CONTEXT    | ARCH  | SPEED            | BALANCED               | PRECISION    | QUANT
+bartowski/Qwen3.5-9B-GGUF                          |    24 |  9421 MB | Yes       | 100 | GPU  | 32768 tok  | qwen3 | Q4_K_M ~127tok/s | Q5_K_M ~91tok/s/~98.9% | Q6_K ~99.6%  | Q2_K,Q3_K_M,Q4_K_M,Q5_K_M,Q6_K,Q8_0
 ```
 
-See [docs/models/model-search.md](docs/models/model-search.md) for details.
+`models search vllm` prints a SafeTensors table (`REPO | SIZE | FITS | QUANT | MAX CTX | ARCHITECTURE | DRAFT MODEL`), flagging whether the weights fit GPU VRAM and pairing quantized repos with any speculative-decoding draft model.
+
+See [docs/models/model-search.md](docs/models/model-search.md) for details and [docs/QUANT_SCORING.md](docs/QUANT_SCORING.md) for the scoring formulas.
 
 ## Documentation
 
@@ -179,7 +183,7 @@ See [docs/models/model-search.md](docs/models/model-search.md) for details.
 
 | Doc | Contents |
 |-----|----------|
-| **[OpenAI API](docs/api/openai-api.md)** | Chat, Completions, Embeddings, Responses, Audio examples |
+| **[OpenAI API](docs/api/openai-api.md)** | Chat, Completions, Embeddings, Responses, Rerank, Audio, SystemOne decision models, throughput, metrics |
 | **[Anthropic API](docs/api/anthropic-api.md)** | Anthropic Messages API translation |
 | **[Architecture](docs/architecture/overview.md)** | Scheduler, backends, ModelFitPlanner, project layout |
 | **[Backend Selection](docs/architecture/backend-selection.md)** | GGUF vs SafeTensors routing logic |
@@ -189,6 +193,7 @@ See [docs/models/model-search.md](docs/models/model-search.md) for details.
 | Doc | Contents |
 |-----|----------|
 | **[Compatibility](docs/COMPATIBILITY.md)** | OpenAI + Anthropic endpoint coverage, feature matrix |
+| **[Usage](docs/USAGE.md)** | API examples, model management CLI, metrics page and monitoring |
 | **[Comparison](docs/COMPARISON.md)** | Landscape vs Ollama / llama-swap / others |
 | **[Benchmarks](docs/BENCHMARKS.md)** | Throughput, swap latency, bench script |
 | **[Conformance Console](docs/CONFORMANCE-CONSOLE.md)** | Tool-calling diagnostics |
@@ -244,6 +249,32 @@ curl http://localhost:9090/v1/messages \
   -H "anthropic-version: 2023-06-01" \
   -d '{"model":"YOUR_ALIAS","max_tokens":64,"messages":[{"role":"user","content":"Hello"}]}'
 ```
+
+**CLI quick reference:**
+
+```bash
+ggs models search "Qwen 7B"                  # hardware-aware GGUF search
+ggs models search vllm "Qwen 7B Instruct"    # SafeTensors/vLLM search
+ggs models pull <repo-id> --quant Q4_K_M     # download + register GGUF
+ggs models pull vllm <repo-id>               # download + register SafeTensors
+ggs models list                              # inventory models on disk
+ggs models register [name|#]                 # register unregistered GGUF files
+ggs models register-all                      # register all unregistered (GGUF + SafeTensors)
+ggs models clean [--yes]                     # delete unregistered duplicate copies
+ggs models delete <name|#>                   # delete a model (file + registry entry)
+ggs models check-updates [--verify]          # compare installed models with Hugging Face
+ggs models update <name|#|all> [--yes]       # replace model files with upstream versions
+ggs check-models [dir]                       # verify GGUF files are not truncated/damaged
+ggs add hf_token <token>                     # save a Hugging Face token for pulls/search
+ggs status                                   # systemd service status
+ggs logs [watch | --tail N]                  # service logs
+ggs stop | restart | version                 # service control and version
+ggs config.toml                              # start the server in the foreground
+```
+
+Also available: `ggs discover-models <dir> -o models.toml`, `ggs sync-hf-metadata`, and `ggs export-registry <models.toml>`. Run `ggs help` for the full list.
+
+Beyond chat, switchboard serves `POST /v1/rerank`, `POST /v1/systemone` (decision models), `GET /v1/models?kind=…`, `GET /v1/models/{id}/throughput`, `GET /v1/models/{id}/runtime`, and the `/v1/conformance/*` diagnostic endpoints. See [OpenAI API](docs/api/openai-api.md) for request shapes.
 
 ## Share GGUF Switchboard
 

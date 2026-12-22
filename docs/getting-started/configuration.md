@@ -92,17 +92,21 @@ auto_discover = true    # Also register any .gguf under models_dir not listed in
 alias = "gemma-4-e4b"     # API model id — use this in Cursor, Cline, etc.
 file = "gemma-4-E4B-it-Q4_K_M.gguf"
 display_name = "Gemma 4 E4B"
-kind = "chat"             # chat | coder | vision | embedding (inferred when omitted)
+kind = "chat"             # chat | coder | vision | decision | embedding | reranker (inferred when omitted)
 enabled = true            # false = hide from /v1/models and scheduling
-priority = true           # Auto-load after idle_timeout (only one should be true)
+priority = true           # Auto-loads at startup and after idle_timeout only when priority_autoload = true
 # port = 18081            # Internal assigned port; refresh normalizes the sequence
 # context_size = 32768    # Pin the context instead of sizing it from free VRAM (optional)
+# ctx = 8192              # Context floor applied on top of heuristic/fallback sizing (optional)
 # ngl = 40                # Pin GPU layers (disables auto_ngl for this model)
 # description = "..."     # Optional blurb for /v1/models + Swagger (or run sync-hf-metadata)
 # max_context_length = 131072  # Model max context from HF/GGUF metadata
 # min_vram_gb = 6         # Approximate minimum VRAM (GB)
 # capabilities = ["tools", "vision"]
 # hf_repo = "lmstudio-community/Qwen3.5-9B-GGUF"
+# chat_template_file = "templates/my-chat.jinja"  # Override embedded Jinja chat template
+# reasoning_format = "deepseek"                   # Passed as --reasoning-format
+# mtp = true              # Auto-set when the GGUF has a drafting head (--spec-type draft-mtp); false disables
 # extra_args = ["--jinja"]  # Extra llama-server flags (optional)
 ```
 
@@ -139,11 +143,12 @@ The CLI writes these fields with `ggs models pull vllm <repo>`. One entry may al
 | `[[models]].alias` | Short id used in API requests (`model` field) |
 | `[[models]].file` | GGUF filename relative to `models_dir`, or absolute path |
 | `[[models]].display_name` | Human-readable name; defaults to a title-cased alias |
-| `[[models]].kind` | `chat`, `coder`, `vision`, `embedding`, or `reranker` — inferred from alias/file when omitted |
+| `[[models]].kind` | `chat`, `coder`, `vision`, `decision`, `embedding`, or `reranker` — inferred from alias/file when omitted |
 | `[[models]].enabled` | When `false`, model is omitted from `/v1/models` and scheduling |
-| `[[models]].priority` | If `true`, this model loads automatically after `idle_timeout` |
+| `[[models]].priority` | If `true` (and `priority_autoload = true`), this model loads at startup and after `idle_timeout` |
 | `[[models]].port` | Normalized internal backend port; discovery and refresh rewrite it from `defaults.base_port` |
 | `[[models]].context_size` | Override per-model `-c` (otherwise sized from `vram_gb`) |
+| `[[models]].ctx` | Context floor applied on top of `context_size`/heuristics/fallback sizing |
 | `[[models]].ngl` | Override per-model `-ngl` (pins against `auto_ngl`) |
 | `[[models]].description` | Optional description shown in `/v1/models` and Swagger |
 | `[[models]].max_context_length` | Model max context from HF/GGUF metadata (not the serving `-c`) |
@@ -151,6 +156,9 @@ The CLI writes these fields with `ggs models pull vllm <repo>`. One entry may al
 | `[[models]].capabilities` | Tags such as `tools`, `vision`, `reasoning` |
 | `[[models]].hf_repo` | Matched Hugging Face repo id after `sync-hf-metadata` |
 | `[[models]].extra_args` | Extra flags appended to `llama-server` launch args |
+| `[[models]].chat_template_file` | Path to a Jinja chat template file (`--chat-template-file`); overrides the embedded template |
+| `[[models]].reasoning_format` | llama-server `--reasoning-format` value (e.g. `deepseek`, `none`) |
+| `[[models]].mtp` | Multi-token prediction: set `true` automatically when the GGUF has a drafting head, or `false` to disable |
 | `[[models]].backend` | Optional `llama.cpp` or `vllm` pin; automatic source selection applies when omitted |
 | `[[models]].vllm_file` | Absolute or model-directory-relative Safetensors repository directory |
 | `[[models]].vllm_hf_repo` | Hugging Face repository id used when no local vLLM directory is present |
@@ -164,7 +172,7 @@ The CLI writes these fields with `ggs models pull vllm <repo>`. One entry may al
 
 Duplicate `[[models]]` entries (same alias or file) are merged automatically on load and during `discover-models --merge`. Only one model may be `priority = true`; extras are cleared with a warning.
 
-Kind is enforced at request time: chat/completions/responses accept `chat`/`coder`/`vision`; `/v1/embeddings` accepts `embedding` only.
+Kind is enforced at request time: chat/completions/responses/messages accept `chat`/`coder`/`vision`; `/v1/embeddings` accepts `embedding` only; `/v1/rerank` accepts `reranker` only; `/v1/systemone` accepts `decision` only.
 
 #### Portable `models.json`
 
@@ -216,9 +224,11 @@ When `kind` is omitted on a `[[models]]` entry, it is inferred from the alias an
 
 | Pattern in alias/file | Inferred `kind` |
 |-----------------------|-----------------|
+| `rerank` | `reranker` |
 | `embed`, `granite-embedding` | `embedding` |
-| `-vl`, `vision`, `mmproj` | `vision` |
+| `-vl`, `vision`, `mmproj`, `wan*`, `*video*`, `*diffusion*` | `vision` |
 | `coder`, `-code` | `coder` |
+| `nimble`, `decision`, `systemone` | `decision` |
 | (default) | `chat` |
 
 Set `enabled = false` to keep a model in the registry but hide it from `/v1/models` and scheduling (useful for vision models missing an `mmproj` sidecar, or models you are still downloading).
@@ -315,9 +325,9 @@ MODELS_DIR=/path/to/models ./deploy.sh --refresh-models
 ./deploy.sh --migrate-models
 ```
 
-#### `models` CLI (search, files, pull)
+#### `models` and local model CLI
 
-Search, browse, and download GGUF models from Hugging Face:
+Search, download, and manage local GGUF and SafeTensors models:
 
 ```bash
 # Search HF Hub for GGUF models
@@ -329,7 +339,11 @@ gguf-switchboard models search "Qwen3.5 9B" --limit 5
 # Override RAM bandwidth for speed estimates (GB/s)
 gguf-switchboard models search "Qwen3.5 9B" --ram-bandwidth-gbps 50
 
-# List .gguf files in a repo (with size and quantization)
+# Search SafeTensors/vLLM models (quant + speculative-decoding pairing)
+gguf-switchboard models search vllm "Qwen 7B Instruct"
+
+# Search or list files inside a Hugging Face repo
+gguf-switchboard models search files lmstudio-community/Qwen3.5-9B-GGUF
 gguf-switchboard models files lmstudio-community/Qwen3.5-9B-GGUF
 
 # Download, validate, and register a model in one step
@@ -346,16 +360,35 @@ gguf-switchboard models pull lmstudio-community/Qwen3.5-9B-GGUF --quant Q4_K_M -
 
 # Dry-run: show what the fit planner would generate without downloading
 gguf-switchboard models pull lmstudio-community/Qwen3.5-9B-GGUF --quant Q4_K_M --fit-dry-run
+
+# Inspect/register/clean/delete models already on disk
+ggs models list                         # list GGUF + SafeTensors files with registry status
+ggs models register [name|#]            # register unregistered GGUF files (all if no target)
+ggs models register-all                 # register everything unregistered (GGUF + SafeTensors)
+ggs models clean [--yes]                # delete unregistered duplicate copies
+ggs models delete <name|#>              # delete a model file and its registry entry
+
+# Check upstream updates and replace installed files
+ggs models check-updates [--verify] [--json] [target]
+ggs models update <name|#|all> [--yes]
+
+# Verify every GGUF is complete (detects truncated/damaged files; exit 1 if any fail)
+ggs check-models [/path/to/models]
+
+# Save a Hugging Face token for gated models (also: HF_TOKEN env var)
+ggs add hf_token hf_...
 ```
+
+`models list`, `register`, `clean`, and `delete` accept `--dir` / `--registry` overrides where applicable; run `ggs help` or `ggs models help` for the full option list.
 
 **`models search` flags:**
 
 | Flag | Description |
 |------|-------------|
-| `--limit N` | Maximum number of repositories to return (default `10`) |
+| `--limit N` | Maximum number of repositories to return (default `10`; `search vllm` defaults to `30`) |
 | `--ram-bandwidth-gbps N` | Override auto-detected RAM bandwidth for speed estimates (useful after `mbw`/`likwid-bench` measurement) |
 
-Search prints FIT/SPEED/BALANCED/PRECISION scores for each result — see [docs/QUANT_SCORING.md](QUANT_SCORING.md) for the exact formulas.
+Search prints SUPPORTED/FIT/MODE/SPEED/BALANCED/PRECISION scores for each result — see [QUANT_SCORING.md](../QUANT_SCORING.md) for the exact formulas.
 
 **`models pull` flags:**
 
@@ -382,10 +415,10 @@ HF_TOKEN=hf_... gguf-switchboard models pull meta-llama/Llama-3-70B-GGUF --quant
 Hardware: System RAM 32.0 GiB | NVIDIA VRAM 24.0 GiB | Total 56.0 GiB
 Speed model inputs: GPU bandwidth 1008 GB/s (NVIDIA GeForce RTX 4090) | RAM bandwidth 40 GB/s (assumed) | GPU efficiency 0.55 | CPU efficiency 0.35
 
-REPO                                               | FILES |     SIZE | FIT | CONTEXT    | ARCH  | SPEED            | BALANCED               | PRECISION    | QUANT
-bartowski/Qwen3.5-9B-GGUF                          |    24 |  9421 MB | 100 | 32768 tok  | qwen3 | Q4_K_M ~127tok/s | Q5_K_M ~91tok/s/~98.9% | Q6_K ~99.6%  | Q2_K,Q3_K_M,Q4_K_M,Q5_K_M,Q6_K,Q8_0
-unsloth/Muse-Glimmer-30B-GGUF                      |    20 | 27855 MB | 100 | 131072 tok | muse-  | IQ2_XXS ~52tok/s | Q5_K_XL ~25tok/s/~98.6%| Q8_0 ~99.9%  | IQ2_XXS,IQ2_XS,IQ2_M,Q2_K_XL,...
-                                                     glimmer
+REPO                                               | FILES |     SIZE | SUPPORTED | FIT | MODE | CONTEXT    | ARCH  | SPEED            | BALANCED               | PRECISION    | QUANT
+bartowski/Qwen3.5-9B-GGUF                          |    24 |  9421 MB | Yes       | 100 | GPU  | 32768 tok  | qwen3 | Q4_K_M ~127tok/s | Q5_K_M ~91tok/s/~98.9% | Q6_K ~99.6%  | Q2_K,Q3_K_M,Q4_K_M,Q5_K_M,Q6_K,Q8_0
+unsloth/Muse-Glimmer-30B-GGUF                      |    20 | 27855 MB | Yes       | 100 | GPU  | 131072 tok | muse-  | IQ2_XXS ~52tok/s | Q5_K_XL ~25tok/s/~98.6%| Q8_0 ~99.9%  | IQ2_XXS,IQ2_XS,IQ2_M,Q2_K_XL,...
+                                                                                                                 glimmer
 FIT: 0-100 memory-fit score for RAM+all GPU VRAM combined (100 = comfortable headroom; 0 = does not fit). MODE: placement of the fastest fitting quant — GPU, GPU+CPU, or CPU — using all usable GPU VRAM. SPEED/PRECISION: the quant that maximizes each — tok/s from a memory-bandwidth model (verify against `llama-bench` on your machine), quality % from published per-quant perplexity measurements ("~" = extrapolated, not directly measured for this architecture). BALANCED: the quant with the best average of speed and quality, both normalized to this model's own quant options — a middle ground when you don't want either extreme. See docs/QUANT_SCORING.md for methodology and sources; override RAM bandwidth with --ram-bandwidth-gbps if you've measured your own.
 Try: ggs models pull bartowski/Qwen3.5-9B-GGUF --quant Q4_K_M   (fastest, ~127 tok/s est.)
      ggs models pull bartowski/Qwen3.5-9B-GGUF --quant Q5_K_M   (balanced, ~91 tok/s / ~98.9% quality est.)
@@ -394,8 +427,10 @@ Try: ggs models pull bartowski/Qwen3.5-9B-GGUF --quant Q4_K_M   (fastest, ~127 t
 
 | Column | Description |
 |--------|-------------|
+| `SUPPORTED` | `Yes` when the repo is standalone-eligible and at least one named quant fits detected capacity; otherwise `No` |
 | `FIT` | 0–100 memory-fit score for combined RAM + all GPU VRAM (100 = comfortable headroom, 0 = doesn't fit) |
 | `MODE` | Placement of the fastest fitting quant: `GPU`, `GPU+CPU`, or `CPU` |
+| `CONTEXT` | Context window from GGUF metadata |
 | `SPEED` | Fastest quant with estimated tok/s |
 | `BALANCED` | Quant at the size midpoint of fitting options (speed/precision trade-off) |
 | `PRECISION` | Least-lossy quant with quality score (% of fp16 quality retained) |
@@ -403,7 +438,9 @@ Try: ggs models pull bartowski/Qwen3.5-9B-GGUF --quant Q4_K_M   (fastest, ~127 t
 
 The footer legend explains each column. The `"~"` prefix on SPEED and PRECISION values means the estimate is extrapolated, not directly measured for that architecture. The `Try:` lines at the end suggest the fastest, balanced, and least precision loss quants with pull commands.
 
-When a repo has FIT=0 (doesn't fit RAM+VRAM), SPEED/BALANCED/PRECISION show `-` and QUANT is empty — the repo is listed but no recommendations are made.
+When no quant in a repo fits RAM+VRAM, `SUPPORTED` is `No`, FIT is `0`, SPEED/BALANCED/PRECISION show `-`, and no pull recommendations are printed — the repo is listed but not recommended.
+
+`models search vllm` prints its own table (`REPO | SIZE | FITS | QUANT | MAX CTX | ARCHITECTURE | DRAFT MODEL`) flagging VRAM fit and pairing quantized repos with compatible speculative-decoding draft models.
 
 #### `discover-models`, `sync-hf-metadata`, and `export-registry` CLI
 
@@ -434,7 +471,7 @@ Generate or refresh `models.toml` without a full deploy:
 - Writes `version = 1`, `[defaults]`, and `[[models]]` entries with aliases, display names, and inferred `kind`
 - Sets `auto_discover = true` on fresh output
 - Writes a sibling **`models.json`** next to the output TOML path
-- Marks the first suitable model as `priority` unless an existing merge already defines one (embedding models are never auto-priority)
+- Marks the first suitable model as `priority` unless an existing merge already defines one (embedding and other non-chat models are never auto-priority). Remember that priority only drives loading when `priority_autoload = true`.
 - Deduplicates entries with the same alias or file on merge
 
 #### Customizing aliases and priorities
@@ -443,7 +480,7 @@ Generate or refresh `models.toml` without a full deploy:
 2. Re-run `./deploy.sh --refresh-models` (or `discover-models --merge`) to pick up new GGUF files while keeping your edits
 3. Restart the service: `sudo systemctl restart gguf-switchboard`
 
-Only one model should have `priority = true` (the idle-timeout default). If multiple are set, the runtime keeps the first and clears the rest with a warning. If none is set after discovery, the best-matching chat model is marked priority (embeddings are skipped).
+Only one model should have `priority = true` (the warm-up default used when `priority_autoload = true`). If multiple are set, the runtime keeps the first and clears the rest with a warning. If none is set after discovery, the best-matching chat model is marked priority (embeddings are skipped).
 
 **Tip — Llama 3.1 tool-call behavior:** Some Meta Llama 3.1 GGUFs ship a tool-use chat template that makes `/v1/chat/completions` return JSON like `{"name":"...","parameters":{...}}` instead of a normal answer (even with no `tools` in the request). gguf-switchboard auto-adds `--chat-template llama3` for Llama 3.1 models unless you already set `--chat-template`, `--chat-template-file`, or `--jinja` in `extra_args`.
 
@@ -462,7 +499,8 @@ You can still define models directly in `config.toml` when you need full control
 ```toml
 bind = "0.0.0.0:9090"        # Address to listen on
 startup_timeout = 60           # Max seconds to wait for model health
-idle_timeout = 600             # Seconds before priority model auto-loads
+idle_timeout = 600             # Seconds of inactivity before priority model auto-loads (with priority_autoload = true)
+priority_autoload = false      # true: load priority model at startup and after idle_timeout
 default_backend = "llama.cpp"  # Default backend engine
 # vram_gb = 12                 # optional override of the detected GPU VRAM
 
@@ -479,7 +517,7 @@ args = [
 ]
 backend_url = "http://127.0.0.1:18081/v1"
 health_url = "http://127.0.0.1:18081/health"
-priority = true                # Auto-load after idle timeout
+priority = true                # Auto-load at startup / after idle timeout only when priority_autoload = true
 
 [models.local-qwen-coder]
 backend = "llama.cpp"
@@ -503,7 +541,7 @@ priority = false
 |-------|-------------|
 | `bind` | Socket address for the HTTP server |
 | `startup_timeout` | Seconds to wait for a backend to become healthy |
-| `idle_timeout` | Seconds of inactivity before the priority model loads |
+| `idle_timeout` | Seconds of inactivity before the priority model loads (only when `priority_autoload = true`) |
 | `default_backend` | Fallback backend engine name |
 | `vram_gb` | Optional override of GPU capacity in GB. Unset: the sum of all GPUs reported by `nvidia-smi`, or 12 with a warning when none can be queried. A value caps aggregate fit planning and is distributed across per-GPU budgets (for vLLM, never below half of the physical VRAM; a pinned `gpu_memory_utilization` is used as written) |
 | `auto_ngl` | When `true`, pick `-ngl` at load from free VRAM + GGUF size (default: `false`) |
@@ -514,7 +552,7 @@ priority = false
 | `models.<id>.args` | Command-line arguments (model path, port, context size, etc.) |
 | `models.<id>.backend_url` | Base URL for the backend's OpenAI-compatible API |
 | `models.<id>.health_url` | Health check endpoint URL |
-| `models.<id>.priority` | If `true`, auto-loads after `idle_timeout` |
+| `models.<id>.priority` | If `true` (and `priority_autoload = true`), auto-loads at startup and after `idle_timeout` |
 | `memory_warning_threshold` | RAM usage % that logs a warning |
 | `memory_critical_threshold` | RAM usage % that auto-unloads the active model |
 | `memory_check_interval_secs` | Seconds between RAM pressure checks |
@@ -546,7 +584,7 @@ sudo systemctl restart gguf-switchboard
 
 **VRAM tradeoff:** larger context uses more GPU memory. On constrained GPUs (e.g. 12 GB), you may need to lower `-c` per model if loads fail or you hit OOM — especially for larger quantised models.
 
-**Automatic fallback:** when a model load fails with an OOM-class error (detected from stderr), the runtime halves the context size and retries until it succeeds or reaches `context_fallback_min` (default `8192`). Missing files, port conflicts, and other non-OOM failures do not reduce context. The reduced value applies for the rest of the process lifetime (it is not written back to `config.toml`).
+**Automatic fallback:** with the planner enabled (default), an OOM-class failure or health timeout advances through the reduction ladder described under ModelFitPlanner below. Reduced values apply only to that load (they are not written back to `models.toml`). `context_fallback_min` (default `8192`) remains the lower bound when the legacy OOM-only context halving fallback is used.
 
 ```toml
 context_fallback_min = 8192
