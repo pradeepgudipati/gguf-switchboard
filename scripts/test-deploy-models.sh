@@ -88,6 +88,12 @@ grep -q 'User=${SERVICE_USER}' deploy.sh
 grep -q 'Group=${SERVICE_GROUP}' deploy.sh
 grep -q 'WorkingDirectory=${INSTALL_DIR}' deploy.sh
 grep -q 'Environment=MODELS_DIR=${MODELS_DIR}' deploy.sh
+grep -q 'detect_cuda_home' scripts/setup-vllm.sh
+grep -q 'cuda_nvcc_usable' scripts/setup-vllm.sh
+grep -q 'ensure_cuda_nvcc' deploy.sh
+grep -q 'CUDA_NVCC_PKGS=' deploy.sh
+grep -q 'Environment=CUDA_HOME=' deploy.sh
+grep -q 'CUDA_HOME' gguf-switchboard.service
 grep -q 'sudo systemctl enable --now gguf-switchboard' deploy.sh
 grep -q 'sudo systemctl stop gguf-switchboard' deploy.sh
 ! grep -q 'systemctl disable' deploy.sh
@@ -149,7 +155,11 @@ cp vllm-runtime/pyproject.toml "$test_vllm_project/pyproject.toml"
 if [ -f vllm-runtime/uv.lock ]; then
   cp vllm-runtime/uv.lock "$test_vllm_project/uv.lock"
 fi
+# Hide a real nvidia-smi so warn_if_no_gpu exercises its warning path even on
+# GPU hosts (where nvidia-smi succeeds and no warning would print).
+nvidia-smi() { return 1; }
 CUDA_VISIBLE_DEVICES="" UV_TEST_LOG="$uv_log" UV_BIN="$fake_uv" setup_vllm "$test_vllm_project" 2>"$TMP/gpu-warn.log"
+unset -f nvidia-smi
 grep -q "sync --project $test_vllm_project" "$uv_log"
 grep -q -- "--frozen" "$uv_log"
 grep -q "run --no-sync --project $test_vllm_project python -c" "$uv_log"

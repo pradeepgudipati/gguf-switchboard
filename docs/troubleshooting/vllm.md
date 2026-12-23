@@ -36,6 +36,24 @@ import probe above still succeeds; only `vllm serve` (and the old
 3. Confirm torch sees CUDA: `/usr/local/bin/uv run --project /opt/vllm python -c "import torch; print(torch.cuda.is_available())"`.
 4. vLLM requires a CUDA GPU — there is no CPU fallback for serving.
 
+## FlashInfer JIT fails: `nvcc fatal: Unknown option '--compress-mode=size'`
+
+**Cause:** vLLM ≥ 0.29 pulls flashinfer ≥ 0.6.18, which JIT-compiles kernels
+at serve time with flags requiring nvcc from CUDA ≥ 12.9. The distro toolkit
+can be older (e.g. Ubuntu's 12.4 `nvidia-cuda-toolkit`).
+
+**Solutions:**
+
+1. Install a newer nvcc side-by-side (driver untouched), e.g. on Ubuntu 26.04:
+   `sudo apt install -y cuda-nvcc-13-1` (lands at `/usr/local/cuda-13.1`).
+   `deploy.sh` does this automatically when a GPU is present, apt is
+   available, and no usable nvcc (≥ 12.9) exists (`ensure_cuda_nvcc`).
+2. Point the runtime at it: `deploy.sh` writes
+   `Environment=CUDA_HOME=<newest usable toolkit>` into the systemd unit
+   automatically (see `detect_cuda_home` in `deploy.sh`); for manual setups,
+   set `CUDA_HOME=/usr/local/cuda-13.1` in the service environment and
+   `systemctl daemon-reload && systemctl restart gguf-switchboard`.
+
 ## Unexpected dependency upgrades (tokenspeed-triton, xgrammar, ...)
 
 **Cause:** without a lockfile, `uv sync` re-resolves floating

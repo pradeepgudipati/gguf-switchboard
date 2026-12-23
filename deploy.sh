@@ -1152,8 +1152,65 @@ warn_if_no_gpu() {
     fi
 }
 
+# Ordered nvcc packages to try (newest first). Ubuntu's archive and NVIDIA's
+# CUDA repo use per-release names (cuda-nvcc-13-1, cuda-nvcc-12-9, ...).
+CUDA_NVCC_PKGS=(cuda-nvcc-13-1 cuda-nvcc-13-0 cuda-nvcc-12-9 cuda-nvcc-12-8)
+
+# Ensure an nvcc new enough for vLLM's flashinfer JIT (>= 12.9; see
+# detect_cuda_home in scripts/setup-vllm.sh). No-op when a usable toolkit
+# already exists or no NVIDIA GPU is present. Fails only when a GPU is
+# present, apt is available, and no usable nvcc can be installed —
+# continuing would break vLLM >= 0.29 at serve time.
+ensure_cuda_nvcc() {
+    local detected=""
+    if detected="$(detect_cuda_home)"; then
+        echo "==> Usable CUDA nvcc already present ($detected)."
+        return 0
+    fi
+    if ! command -v nvidia-smi >/dev/null 2>&1 || ! nvidia-smi -L >/dev/null 2>&1; then
+        echo "==> No NVIDIA GPU detected; skipping CUDA nvcc setup (vLLM serve requires a CUDA GPU)."
+        return 0
+    fi
+    if ! command -v apt-get >/dev/null 2>&1; then
+        echo "WARNING: vLLM >= 0.29 needs nvcc from CUDA >= 12.9 for flashinfer JIT and no usable nvcc was found;" >&2
+        echo "WARNING: no apt-get to install one — install a CUDA >= 12.9 toolkit manually (see docs/troubleshooting/vllm.md)." >&2
+        return 0
+    fi
+    echo "==> No usable CUDA nvcc (>= 12.9) found; installing via apt..."
+    sudo apt-get update -qq
+    # NOTE: no `apt-cache ... | grep -q` pipe here — under `set -o pipefail`
+    # grep -q's early exit makes the writer die with SIGPIPE (141), which
+    # reads as "no match". Match in pure bash instead.
+    local pkg policy candidate=""
+    for pkg in "${CUDA_NVCC_PKGS[@]}"; do
+        policy="$(apt-cache policy "$pkg" 2>/dev/null)"
+        if [[ "$policy" =~ Candidate:\ [0-9] ]]; then
+            candidate="$pkg"
+            break
+        fi
+    done
+    if [[ -z "$candidate" ]]; then
+        echo "ERROR: no installable CUDA nvcc package (${CUDA_NVCC_PKGS[*]}) — vLLM >= 0.29 requires nvcc from CUDA >= 12.9." >&2
+        echo "       Add NVIDIA's CUDA repo or install a toolkit manually (docs/troubleshooting/vllm.md), then re-run ./deploy.sh." >&2
+        return 1
+    fi
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y "$candidate"
+    if detected="$(detect_cuda_home)"; then
+        echo "==> CUDA nvcc ready ($detected)."
+        return 0
+    fi
+    echo "ERROR: installed $candidate but no usable nvcc (>= 12.9) detected." >&2
+    return 1
+}
+
 write_systemd_unit() {
     echo "==> Installing systemd unit ($SERVICE_FILE)..."
+    local cuda_home_line=""
+    local detected_cuda_home=""
+    if detected_cuda_home="$(detect_cuda_home)"; then
+        echo "==> Using CUDA_HOME=$detected_cuda_home for vLLM flashinfer JIT."
+        cuda_home_line="Environment=CUDA_HOME=${detected_cuda_home}"
+    fi
     sudo tee "$SERVICE_FILE" >/dev/null <<EOF
 [Unit]
 Description=GGUF Switchboard - local llama.cpp and vLLM model router
@@ -1167,6 +1224,7 @@ WorkingDirectory=${INSTALL_DIR}
 Environment=RUST_LOG=info
 Environment=MODELS_DIR=${MODELS_DIR}
 Environment=HOME=${STATE_DIR}
+${cuda_home_line}
 ExecStart=${BIN} ${CONFIG_FILE}
 Restart=on-failure
 RestartSec=5
@@ -1855,6 +1913,7 @@ if [[ "$SKIP_VLLM" != "true" ]]; then
         echo "==> Removing $VLLM_PROJECT_DIR/.venv for a clean reinstall..."
         rm -rf "$VLLM_PROJECT_DIR/.venv" 2>/dev/null || sudo rm -rf "$VLLM_PROJECT_DIR/.venv"
     fi
+    ensure_cuda_nvcc
     VLLM_DEPLOY_LOG="$(mktemp)"
     VLLM_RELEASE_CHANNEL="$VLLM_RELEASE_CHANNEL" \
         ensure_vllm_current "$VLLM_PROJECT_DIR" 2>&1 | tee "$VLLM_DEPLOY_LOG"

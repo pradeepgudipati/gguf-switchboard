@@ -97,6 +97,56 @@ vllm_version_bounds() {
         "$project_dir/pyproject.toml" | head -n 1
 }
 
+# Minimum nvcc version for flashinfer JIT (a vLLM >= 0.29 dependency):
+# --compress-mode=size requires CUDA >= 12.9.
+MIN_CUDA_NVCC_VERSION="12.9"
+
+# Print "major.minor" for an nvcc binary, or fail. Pure bash (no pipes):
+# callers run under `set -o pipefail`, where `cmd | grep -q` / `| head -n 1`
+# can report SIGPIPE (141) from the writer instead of the match result.
+nvcc_version() {
+    local nvcc_bin="${1:?nvcc path required}" out
+    [[ -x "$nvcc_bin" ]] || return 1
+    out="$("$nvcc_bin" --version 2>/dev/null)" || return 1
+    [[ "$out" =~ release\ ([0-9]+)\.([0-9]+) ]] || return 1
+    printf '%s' "${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
+}
+
+# Succeeds when an nvcc binary reports >= $MIN_CUDA_NVCC_VERSION.
+cuda_nvcc_usable() {
+    local version
+    version="$(nvcc_version "${1:?nvcc path required}")" || return 1
+    [[ -n "$version" ]] || return 1
+    printf '%s\n' "$MIN_CUDA_NVCC_VERSION" "$version" | sort -V -C
+}
+
+# Print the CUDA_HOME whose bin/nvcc is new enough for flashinfer JIT.
+# Prefers $CUDA_HOME, then PATH's nvcc, then /usr/local/cuda* toolkits.
+# Fails when nothing usable exists (caller decides: install, warn, or skip).
+detect_cuda_home() {
+    local candidate bindir
+    local candidates=()
+    if [[ -n "${CUDA_HOME:-}" ]]; then
+        if cuda_nvcc_usable "$CUDA_HOME/bin/nvcc"; then
+            printf '%s' "$CUDA_HOME"
+            return 0
+        fi
+        echo "WARNING: CUDA_HOME=$CUDA_HOME has no usable nvcc (>= $MIN_CUDA_NVCC_VERSION); scanning other toolkits." >&2
+    fi
+    if command -v nvcc >/dev/null 2>&1; then
+        candidates+=("$(command -v nvcc)")
+    fi
+    candidates+=(/usr/local/cuda/bin/nvcc /usr/local/cuda-*/bin/nvcc)
+    for candidate in "${candidates[@]}"; do
+        if cuda_nvcc_usable "$candidate"; then
+            bindir="$(dirname "$candidate")"
+            printf '%s' "$(dirname "$bindir")"
+            return 0
+        fi
+    done
+    return 1
+}
+
 latest_allowed_vllm_release() {
     local project_dir="${1:-$VLLM_PROJECT_DIR}"
     local minimum_minor maximum_minor
