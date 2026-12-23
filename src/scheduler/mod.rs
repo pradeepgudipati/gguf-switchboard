@@ -798,6 +798,41 @@ impl Scheduler {
             self.clear_loaded_slot().await;
         }
 
+        // Launch-arg changes (e.g. adaptive probe persisted new batch flags)
+        // must be picked up by the next request: drop cached runtime args and
+        // unload the changed backend, including when it is currently resident.
+        let old_models = self.inner.models.read().clone();
+        let changed: Vec<String> = new_models
+            .iter()
+            .filter_map(|(id, new_cfg)| {
+                old_models
+                    .get(id)
+                    .filter(|old_cfg| {
+                        old_cfg.args != new_cfg.args
+                            || old_cfg.command != new_cfg.command
+                            || old_cfg.backend != new_cfg.backend
+                    })
+                    .map(|_| id.clone())
+            })
+            .collect();
+        for id in &changed {
+            self.inner.runtime_args.write().await.remove(id);
+            let backend = self.inner.backends.write().await.remove(id);
+            if let Some(backend) = backend {
+                let _ = backend.unload().await;
+            }
+            if self.inner.loaded.read().await.as_deref() == Some(id.as_str()) {
+                info!(
+                    model = %id,
+                    "Unloading model whose launch settings changed on registry refresh"
+                );
+                MODEL_UNLOADS_TOTAL
+                    .with_label_values(&[id.as_str(), "registry_refresh"])
+                    .inc();
+                self.clear_loaded_slot().await;
+            }
+        }
+
         {
             let mut backs = self.inner.backends.write().await;
             let stale: Vec<String> = backs
@@ -2320,6 +2355,33 @@ mod review_fix_tests {
         model.mtp = true;
         config.startup_timeout = 1;
         config
+    }
+
+    #[tokio::test]
+    async fn replace_models_clears_stale_runtime_args_when_launch_args_change() {
+        let scheduler = Scheduler::new(registry_like_config()).await.unwrap();
+        scheduler.inner.runtime_args.write().await.insert(
+            "qwen".to_string(),
+            vec!["-m".into(), "/nonexistent/q.gguf".into()],
+        );
+        let mut new_models = scheduler.inner.models.read().clone();
+        let qwen = new_models.get_mut("qwen").unwrap();
+        qwen.args
+            .extend(["-b".into(), "4096".into(), "-ub".into(), "4096".into()]);
+        scheduler.replace_models(new_models).await.unwrap();
+
+        assert!(
+            scheduler
+                .inner
+                .runtime_args
+                .read()
+                .await
+                .get("qwen")
+                .is_none(),
+            "stale runtime args must be dropped so the next client request reloads with the new flags"
+        );
+        let cfg = scheduler.model_config("qwen").unwrap();
+        assert!(cfg.args.contains(&"4096".to_string()));
     }
 
     #[tokio::test]

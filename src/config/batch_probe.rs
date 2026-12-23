@@ -219,6 +219,15 @@ pub(crate) fn should_probe_vllm(entry: &RegistryEntry) -> bool {
     })
 }
 
+/// Human-readable endpoint labels the probe exercises for an entry/kind.
+pub(crate) fn endpoint_labels(entry: &RegistryEntry, decision_marker: bool) -> Vec<&'static str> {
+    ProbeModelKind::from_entry(entry, decision_marker)
+        .endpoints()
+        .iter()
+        .map(|endpoint| endpoint.label())
+        .collect()
+}
+
 /// Apply a successful probe result to a registry entry.
 pub(crate) fn apply_outcome(entry: &mut RegistryEntry, outcome: &BatchProbeOutcome) {
     match outcome.backend {

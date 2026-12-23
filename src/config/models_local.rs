@@ -511,6 +511,92 @@ fn truncate(s: &str, max: usize) -> String {
 
 // ── ggs models probe ────────────────────────────────────────────────────────
 
+#[derive(Debug, Clone)]
+struct ProbeTableRow {
+    model: String,
+    backend: &'static str,
+    endpoints: String,
+    result: String,
+    settings: String,
+    payload: String,
+    toml_status: String,
+}
+
+fn llama_settings_label(entry: &super::models_registry::RegistryEntry) -> String {
+    match (entry.batch_size, entry.ubatch_size) {
+        (Some(batch), Some(ubatch)) => format!("-b {batch} -ub {ubatch}"),
+        (Some(batch), None) => format!("-b {batch} (ubatch default)"),
+        (None, Some(ubatch)) => format!("-ub {ubatch} (batch default)"),
+        (None, None) => "llama.cpp defaults (batch 2048, ubatch 512)".to_string(),
+    }
+}
+
+fn vllm_settings_label(entry: &super::models_registry::RegistryEntry) -> String {
+    entry
+        .max_num_batched_tokens
+        .map(|value| format!("--max-num-batched-tokens {value}"))
+        .unwrap_or_else(|| "vLLM default (2048)".to_string())
+}
+
+fn render_probe_table(rows: &[ProbeTableRow]) -> String {
+    let headers = [
+        "Model",
+        "Backend",
+        "Endpoints",
+        "Result",
+        "Settings deployed",
+        "Payload",
+        "models.toml",
+    ];
+    let cells: Vec<[String; 7]> = rows
+        .iter()
+        .map(|row| {
+            [
+                row.model.clone(),
+                row.backend.to_string(),
+                row.endpoints.clone(),
+                row.result.clone(),
+                row.settings.clone(),
+                row.payload.clone(),
+                row.toml_status.clone(),
+            ]
+        })
+        .collect();
+    let widths: Vec<usize> = (0..headers.len())
+        .map(|column| {
+            headers[column]
+                .len()
+                .max(cells.iter().map(|row| row[column].len()).max().unwrap_or(0))
+        })
+        .collect();
+    let mut out = String::new();
+    let mut push_row = |values: &[String]| {
+        for (idx, value) in values.iter().enumerate() {
+            if idx > 0 {
+                out.push_str("  ");
+            }
+            out.push_str(&format!("{value:<width$}", width = widths[idx]));
+        }
+        out.push('\n');
+    };
+    push_row(
+        &headers
+            .iter()
+            .map(|header| header.to_string())
+            .collect::<Vec<_>>(),
+    );
+    push_row(
+        &widths
+            .iter()
+            .map(|width| "-".repeat(*width))
+            .collect::<Vec<_>>(),
+    );
+    for row in &cells {
+        push_row(row);
+    }
+    out
+}
+
 /// Run the adaptive llama.cpp/vLLM batch probe for installed models.
 ///
 /// With `--all`, probes every registered model (both GGUF/llama.cpp and vLLM
@@ -574,81 +660,211 @@ pub async fn cmd_probe_local(args: &[String]) -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
 
-    let mut probed = 0usize;
+    let mut rows: Vec<ProbeTableRow> = Vec::new();
+    let mut probed_models = 0usize;
+
     for idx in selected {
         let alias = registry.models[idx].alias.clone();
         let probe_cfg = registry.models[idx].clone();
-        let mut did_work = false;
+        let mut pending_rows: Vec<ProbeTableRow> = Vec::new();
 
         if !probe_cfg.file.is_empty() {
+            let endpoints = super::batch_probe::endpoint_labels(&probe_cfg, false).join(", ");
+            let endpoints = if endpoints.is_empty() {
+                "-".to_string()
+            } else {
+                endpoints
+            };
             match resolve_model_path(&dirs, &probe_cfg.file) {
                 Ok(model_path) => {
                     let path_ref = Path::new(&model_path);
                     match validate_gguf_model(path_ref) {
                         Ok(meta) => {
-                            did_work = true;
+                            let endpoints = super::batch_probe::endpoint_labels(
+                                &probe_cfg,
+                                meta.decision_type.is_some(),
+                            )
+                            .join(", ");
                             println!("Probing {alias} (llama.cpp GGUF)...");
-                            match super::batch_probe::probe_llama_entry(
+                            let probe_result = super::batch_probe::probe_llama_entry(
                                 &probe_cfg,
                                 path_ref,
                                 &meta,
                                 &registry.defaults,
                                 true,
                             )
-                            .await
-                            {
+                            .await;
+                            match probe_result {
                                 Ok(Some(outcome)) => {
                                     super::batch_probe::apply_outcome(
                                         &mut registry.models[idx],
                                         &outcome,
                                     );
+                                    pending_rows.push(ProbeTableRow {
+                                        model: alias.clone(),
+                                        backend: "llama.cpp",
+                                        endpoints,
+                                        result: "✓ OK".to_string(),
+                                        settings: llama_settings_label(&registry.models[idx]),
+                                        payload: format!("~{} tokens", outcome.payload_tokens),
+                                        toml_status: "✓ updated".to_string(),
+                                    });
                                 }
-                                Ok(None) => {}
+                                Ok(None) => {
+                                    pending_rows.push(ProbeTableRow {
+                                        model: alias.clone(),
+                                        backend: "llama.cpp",
+                                        endpoints,
+                                        result: "⚠ no rung verified".to_string(),
+                                        settings: llama_settings_label(&registry.models[idx]),
+                                        payload: "-".to_string(),
+                                        toml_status: "✓ saved (unchanged)".to_string(),
+                                    });
+                                }
                                 Err(error) => {
-                                    eprintln!("⚠ Batch probe skipped for {alias}: {error}")
+                                    eprintln!("⚠ Batch probe skipped for {alias}: {error}");
+                                    pending_rows.push(ProbeTableRow {
+                                        model: alias.clone(),
+                                        backend: "llama.cpp",
+                                        endpoints,
+                                        result: format!("✗ {}", truncate(&error, 48)),
+                                        settings: llama_settings_label(&registry.models[idx]),
+                                        payload: "-".to_string(),
+                                        toml_status: "✓ saved (unchanged)".to_string(),
+                                    });
                                 }
                             }
                         }
                         Err(reason) => {
-                            eprintln!("⚠ Batch probe skipped for {alias}: {reason}")
+                            let detail = reason.to_string();
+                            eprintln!("⚠ Batch probe skipped for {alias}: {detail}");
+                            pending_rows.push(ProbeTableRow {
+                                model: alias.clone(),
+                                backend: "llama.cpp",
+                                endpoints,
+                                result: format!("✗ {}", truncate(&detail, 48)),
+                                settings: llama_settings_label(&registry.models[idx]),
+                                payload: "-".to_string(),
+                                toml_status: "✓ saved (unchanged)".to_string(),
+                            });
                         }
                     }
                 }
-                Err(error) => eprintln!("⚠ Batch probe skipped for {alias}: {error}"),
+                Err(error) => {
+                    let detail = error.to_string();
+                    eprintln!("⚠ Batch probe skipped for {alias}: {detail}");
+                    pending_rows.push(ProbeTableRow {
+                        model: alias.clone(),
+                        backend: "llama.cpp",
+                        endpoints,
+                        result: format!("✗ {}", truncate(&detail, 48)),
+                        settings: llama_settings_label(&registry.models[idx]),
+                        payload: "-".to_string(),
+                        toml_status: "✓ saved (unchanged)".to_string(),
+                    });
+                }
             }
         }
 
         if probe_cfg.has_vllm_source() {
-            did_work = true;
+            let endpoints = super::batch_probe::endpoint_labels(&probe_cfg, false).join(", ");
+            let endpoints = if endpoints.is_empty() {
+                "-".to_string()
+            } else {
+                endpoints
+            };
             println!("Probing {alias} (vLLM)...");
-            match super::batch_probe::probe_vllm_entry(
+            let probe_result = super::batch_probe::probe_vllm_entry(
                 &registry.models[idx],
                 &registry.defaults,
                 true,
             )
-            .await
-            {
+            .await;
+            match probe_result {
                 Ok(Some(outcome)) => {
                     super::batch_probe::apply_outcome(&mut registry.models[idx], &outcome);
+                    pending_rows.push(ProbeTableRow {
+                        model: alias.clone(),
+                        backend: "vLLM",
+                        endpoints,
+                        result: "✓ OK".to_string(),
+                        settings: vllm_settings_label(&registry.models[idx]),
+                        payload: format!("~{} tokens", outcome.payload_tokens),
+                        toml_status: "✓ updated".to_string(),
+                    });
                 }
-                Ok(None) => {}
-                Err(error) => eprintln!("⚠ vLLM batch probe skipped for {alias}: {error}"),
+                Ok(None) => {
+                    pending_rows.push(ProbeTableRow {
+                        model: alias.clone(),
+                        backend: "vLLM",
+                        endpoints,
+                        result: "⚠ no rung verified".to_string(),
+                        settings: vllm_settings_label(&registry.models[idx]),
+                        payload: "-".to_string(),
+                        toml_status: "✓ saved (unchanged)".to_string(),
+                    });
+                }
+                Err(error) => {
+                    eprintln!("⚠ vLLM batch probe skipped for {alias}: {error}");
+                    pending_rows.push(ProbeTableRow {
+                        model: alias.clone(),
+                        backend: "vLLM",
+                        endpoints,
+                        result: format!("✗ {}", truncate(&error, 48)),
+                        settings: vllm_settings_label(&registry.models[idx]),
+                        payload: "-".to_string(),
+                        toml_status: "✓ saved (unchanged)".to_string(),
+                    });
+                }
             }
         }
 
-        if !did_work {
+        if pending_rows.is_empty() {
             eprintln!("⚠ Skipped {alias}: registry entry has no GGUF or vLLM source");
-            continue;
+            pending_rows.push(ProbeTableRow {
+                model: alias.clone(),
+                backend: "-",
+                endpoints: "-".to_string(),
+                result: "⚠ no source".to_string(),
+                settings: "-".to_string(),
+                payload: "-".to_string(),
+                toml_status: "✓ saved (unchanged)".to_string(),
+            });
         }
-        registry.write(&path)?;
-        probed += 1;
+
+        match registry.write(&path) {
+            Ok(()) => {
+                probed_models += 1;
+            }
+            Err(error) => {
+                eprintln!("⚠ Could not update models.toml for {alias}: {error}");
+                for row in &mut pending_rows {
+                    row.toml_status = "✗ write failed".to_string();
+                }
+            }
+        }
+        rows.extend(pending_rows);
     }
 
     let _ = registry.write_json(&json_sibling(&path));
+    println!();
+    print!("{}", render_probe_table(&rows));
+    println!();
     println!(
-        "Probed {probed} model(s). Run `ggs restart` or POST /v1/models/refresh to apply updated flags."
+        "✓ models.toml updated: {path} ({} model(s), {} probed source(s))",
+        probed_models,
+        rows.len()
     );
-    super::models_cmd::refresh_after_pull().await;
+    let refreshed = super::models_cmd::refresh_after_pull().await;
+    if refreshed {
+        println!(
+            "✓ Running server refreshed; models whose launch settings changed were unloaded and will use these settings on the next client request."
+        );
+    } else {
+        println!(
+            "Start or restart gguf-switchboard to apply these settings on the next client request."
+        );
+    }
     Ok(())
 }
 
@@ -1313,6 +1529,30 @@ mod tests {
         assert!(canonical(&dir).starts_with(canonical(tmp.path())));
         let other = tempfile::tempdir().unwrap();
         assert!(!canonical(&outside).starts_with(canonical(other.path())));
+    }
+
+    #[test]
+    fn probe_table_lists_settings_and_registry_confirmation() {
+        let rows = vec![ProbeTableRow {
+            model: "clef-flash".to_string(),
+            backend: "llama.cpp",
+            endpoints: "decision-systemone".to_string(),
+            result: "✓ OK".to_string(),
+            settings: "-b 4096 -ub 4096".to_string(),
+            payload: "~3481 tokens".to_string(),
+            toml_status: "✓ updated".to_string(),
+        }];
+        let table = render_probe_table(&rows);
+        for expected in [
+            "Model",
+            "Settings deployed",
+            "models.toml",
+            "clef-flash",
+            "-b 4096 -ub 4096",
+            "✓ updated",
+        ] {
+            assert!(table.contains(expected), "missing {expected} in:\n{table}");
+        }
     }
 
     #[test]
