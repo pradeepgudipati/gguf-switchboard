@@ -171,10 +171,7 @@ pub async fn chat_completions(
             ],
         );
 
-        let body = Body::from_stream(guarded.map(|s: Result<String, _>| {
-            s.map(bytes::Bytes::from)
-                .map_err(|e| std::io::Error::other(e.to_string()))
-        }));
+        let body = Body::from_stream(guarded.map(|s: Result<String, _>| s.map(bytes::Bytes::from)));
 
         Ok(Response::builder()
             .status(StatusCode::OK)
