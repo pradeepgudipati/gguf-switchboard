@@ -15,7 +15,8 @@ Environment=RUST_LOG=info
 Environment=MODELS_DIR=/var/lib/gguf-switchboard/models
 Environment=HOME=/var/lib/gguf-switchboard
 # CUDA_HOME points flashinfer JIT (vLLM >= 0.29) at an nvcc from CUDA >= 12.9.
-# deploy.sh sets this when such a toolkit exists (see detect_cuda_home).
+# deploy.sh sets this to the vLLM venv's bundled toolkit or a system one
+# (see detect_cuda_home in scripts/setup-vllm.sh).
 Environment=CUDA_HOME=/usr/local/cuda-13.1
 ExecStart=/usr/local/bin/gguf-switchboard /opt/gguf-switchboard/config.toml
 Restart=on-failure

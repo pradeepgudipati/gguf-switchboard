@@ -1158,12 +1158,13 @@ CUDA_NVCC_PKGS=(cuda-nvcc-13-1 cuda-nvcc-13-0 cuda-nvcc-12-9 cuda-nvcc-12-8)
 
 # Ensure an nvcc new enough for vLLM's flashinfer JIT (>= 12.9; see
 # detect_cuda_home in scripts/setup-vllm.sh). No-op when a usable toolkit
-# already exists or no NVIDIA GPU is present. Fails only when a GPU is
-# present, apt is available, and no usable nvcc can be installed —
-# continuing would break vLLM >= 0.29 at serve time.
+# already exists — including the vLLM venv's bundled nvidia-cuda-nvcc — or
+# no NVIDIA GPU is present. Fails only when a GPU is present, apt is
+# available, and no usable nvcc can be installed — continuing would break
+# vLLM >= 0.29 at serve time.
 ensure_cuda_nvcc() {
     local detected=""
-    if detected="$(detect_cuda_home)"; then
+    if detected="$(detect_cuda_home "$VLLM_PROJECT_DIR")"; then
         echo "==> Usable CUDA nvcc already present ($detected)."
         return 0
     fi
@@ -1195,7 +1196,7 @@ ensure_cuda_nvcc() {
         return 1
     fi
     sudo DEBIAN_FRONTEND=noninteractive apt-get install -y "$candidate"
-    if detected="$(detect_cuda_home)"; then
+    if detected="$(detect_cuda_home "$VLLM_PROJECT_DIR")"; then
         echo "==> CUDA nvcc ready ($detected)."
         return 0
     fi
@@ -1207,7 +1208,7 @@ write_systemd_unit() {
     echo "==> Installing systemd unit ($SERVICE_FILE)..."
     local cuda_home_line=""
     local detected_cuda_home=""
-    if detected_cuda_home="$(detect_cuda_home)"; then
+    if detected_cuda_home="$(detect_cuda_home "$VLLM_PROJECT_DIR")"; then
         echo "==> Using CUDA_HOME=$detected_cuda_home for vLLM flashinfer JIT."
         cuda_home_line="Environment=CUDA_HOME=${detected_cuda_home}"
     fi
@@ -1913,7 +1914,6 @@ if [[ "$SKIP_VLLM" != "true" ]]; then
         echo "==> Removing $VLLM_PROJECT_DIR/.venv for a clean reinstall..."
         rm -rf "$VLLM_PROJECT_DIR/.venv" 2>/dev/null || sudo rm -rf "$VLLM_PROJECT_DIR/.venv"
     fi
-    ensure_cuda_nvcc
     VLLM_DEPLOY_LOG="$(mktemp)"
     VLLM_RELEASE_CHANNEL="$VLLM_RELEASE_CHANNEL" \
         ensure_vllm_current "$VLLM_PROJECT_DIR" 2>&1 | tee "$VLLM_DEPLOY_LOG"
@@ -1928,6 +1928,10 @@ if [[ "$SKIP_VLLM" != "true" ]]; then
     fi
     rm -f "$VLLM_DEPLOY_LOG"
     ensure_vllm_service_readable "$VLLM_PROJECT_DIR"
+    # vLLM 0.34 ships nvidia-cuda-nvcc inside the runtime venv; detect that
+    # toolkit before falling back to an apt install. Runs after sync so a
+    # fresh venv is present.
+    ensure_cuda_nvcc
     # Retire the old in-tree venv before the registry is repaired: a stale
     # vllm_project must look stale by the time configure_vllm_defaults probes
     # it, otherwise it is still "usable" and deploy then deletes its venv out

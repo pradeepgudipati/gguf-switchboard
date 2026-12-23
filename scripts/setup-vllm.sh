@@ -121,9 +121,12 @@ cuda_nvcc_usable() {
 }
 
 # Print the CUDA_HOME whose bin/nvcc is new enough for flashinfer JIT.
-# Prefers $CUDA_HOME, then PATH's nvcc, then /usr/local/cuda* toolkits.
-# Fails when nothing usable exists (caller decides: install, warn, or skip).
+# Prefers $CUDA_HOME, then the vLLM venv's bundled toolkit (nvidia-cuda-nvcc
+# installs under site-packages/nvidia/cu*/), then PATH's nvcc, then
+# /usr/local/cuda* toolkits. Fails when nothing usable exists (caller decides:
+# install, warn, or skip).
 detect_cuda_home() {
+    local project_dir="${1:-${VLLM_PROJECT_DIR:-}}"
     local candidate bindir
     local candidates=()
     if [[ -n "${CUDA_HOME:-}" ]]; then
@@ -132,6 +135,10 @@ detect_cuda_home() {
             return 0
         fi
         echo "WARNING: CUDA_HOME=$CUDA_HOME has no usable nvcc (>= $MIN_CUDA_NVCC_VERSION); scanning other toolkits." >&2
+    fi
+    if [[ -n "$project_dir" && -d "$project_dir/.venv" ]]; then
+        candidates+=("$project_dir"/.venv/lib/python*/site-packages/nvidia/cu*/bin/nvcc)
+        candidates+=("$project_dir"/.venv/lib/python*/site-packages/nvidia/cuda_nvcc/bin/nvcc)
     fi
     if command -v nvcc >/dev/null 2>&1; then
         candidates+=("$(command -v nvcc)")

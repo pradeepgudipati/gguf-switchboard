@@ -44,14 +44,19 @@ can be older (e.g. Ubuntu's 12.4 `nvidia-cuda-toolkit`).
 
 **Solutions:**
 
-1. Install a newer nvcc side-by-side (driver untouched), e.g. on Ubuntu 26.04:
+1. `deploy.sh` prefers the vLLM runtime venv's bundled CUDA toolkit
+   (`nvidia-cuda-nvcc` via `humming-kernels[cu13]`, installed under
+   `.venv/lib/python*/site-packages/nvidia/cu*/`) and writes that path as
+   `Environment=CUDA_HOME=...` in the systemd unit. No system toolkit is
+   required when the bundled one is present.
+2. With no bundled toolkit, `deploy.sh` installs a newer nvcc side-by-side
+   (driver untouched), e.g. on Ubuntu 26.04:
    `sudo apt install -y cuda-nvcc-13-1` (lands at `/usr/local/cuda-13.1`).
-   `deploy.sh` does this automatically when a GPU is present, apt is
-   available, and no usable nvcc (≥ 12.9) exists (`ensure_cuda_nvcc`).
-2. Point the runtime at it: `deploy.sh` writes
-   `Environment=CUDA_HOME=<newest usable toolkit>` into the systemd unit
-   automatically (see `detect_cuda_home` in `deploy.sh`); for manual setups,
-   set `CUDA_HOME=/usr/local/cuda-13.1` in the service environment and
+   If the apt archive does not provide those packages, add NVIDIA's CUDA
+   repository or install a CUDA ≥ 12.9 toolkit manually, then re-run
+   `./deploy.sh`.
+3. For manual setups, point `CUDA_HOME` at the toolkit root (`bin/nvcc`
+   inside it) in the service environment and run
    `systemctl daemon-reload && systemctl restart gguf-switchboard`.
 
 ## Unexpected dependency upgrades (tokenspeed-triton, xgrammar, ...)

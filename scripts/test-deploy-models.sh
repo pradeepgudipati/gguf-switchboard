@@ -94,6 +94,15 @@ grep -q 'ensure_cuda_nvcc' deploy.sh
 grep -q 'CUDA_NVCC_PKGS=' deploy.sh
 grep -q 'Environment=CUDA_HOME=' deploy.sh
 grep -q 'CUDA_HOME' gguf-switchboard.service
+grep -q 'site-packages/nvidia/cu\*/bin/nvcc' scripts/setup-vllm.sh
+# Provisioning must happen after vLLM sync: the runtime venv bundles CUDA 13
+# nvcc (nvidia-cuda-nvcc via humming-kernels[cu13]), so a fresh host with no
+# system nvcc >= 12.9 must not fail trying to apt-install one first.
+ensure_cuda_line="$(grep -n '^    ensure_cuda_nvcc$' deploy.sh | head -1 | cut -d: -f1)"
+vllm_sync_line="$(grep -n 'ensure_vllm_current "\$VLLM_PROJECT_DIR"' deploy.sh | head -1 | cut -d: -f1)"
+test -n "$ensure_cuda_line"
+test -n "$vllm_sync_line"
+test "$vllm_sync_line" -lt "$ensure_cuda_line"
 grep -q 'sudo systemctl enable --now gguf-switchboard' deploy.sh
 grep -q 'sudo systemctl stop gguf-switchboard' deploy.sh
 ! grep -q 'systemctl disable' deploy.sh
@@ -117,6 +126,32 @@ GGUF_SWITCHBOARD_VLLM_LIB=1 source ./scripts/setup-vllm.sh
 # the service user cannot traverse /home/<deployer> on a 0750 home.
 grep -q 'UV_PYTHON_INSTALL_DIR' scripts/setup-vllm.sh
 test "$UV_PYTHON_INSTALL_DIR" = "/opt/vllm/.python"
+
+# The vLLM runtime venv bundles its own CUDA toolkit (nvidia-cuda-nvcc ->
+# site-packages/nvidia/cu13). detect_cuda_home must return it so flashinfer
+# JIT works on hosts whose system nvcc is older than 12.9 (or absent).
+fake_cuda_project="$TMP/cuda-project"
+fake_venv_cuda="$fake_cuda_project/.venv/lib/python3.12/site-packages/nvidia/cu13"
+mkdir -p "$fake_venv_cuda/bin"
+cat >"$fake_venv_cuda/bin/nvcc" <<'EOF'
+#!/bin/sh
+[ "${1:-}" = "--version" ] || exit 1
+echo "Cuda compilation tools, release 13.5, V13.5.37"
+EOF
+chmod +x "$fake_venv_cuda/bin/nvcc"
+detected_cuda="$(unset CUDA_HOME; detect_cuda_home "$fake_cuda_project")"
+test "$detected_cuda" = "$fake_venv_cuda"
+# An older toolchain in the venv does not satisfy the >= 12.9 requirement.
+old_venv_cuda="$fake_cuda_project/.venv/lib/python3.12/site-packages/nvidia/cu12"
+mkdir -p "$old_venv_cuda/bin"
+cat >"$old_venv_cuda/bin/nvcc" <<'EOF'
+#!/bin/sh
+[ "${1:-}" = "--version" ] || exit 1
+echo "Cuda compilation tools, release 12.4, V12.4.131"
+EOF
+chmod +x "$old_venv_cuda/bin/nvcc"
+! cuda_nvcc_usable "$old_venv_cuda/bin/nvcc"
+cuda_nvcc_usable "$fake_venv_cuda/bin/nvcc"
 fake_uv="$TMP/uv"
 uv_log="$TMP/uv.log"
 cat >"$fake_uv" <<'EOF'
@@ -196,6 +231,20 @@ grep -q 'UV_PYTHON_INSTALL_DIR' scripts/setup-vllm.sh
 grep -q 'HOME="$STATE_DIR"' deploy.sh
 grep -q 'vllm_probe_output' deploy.sh
 
+# A bundled venv toolkit satisfies ensure_cuda_nvcc without sudo/apt.
+never_apt_log="$TMP/never-apt.log"
+fake_sudo_dir="$TMP/fake-sudo"
+mkdir -p "$fake_sudo_dir"
+cat >"$fake_sudo_dir/sudo" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >>"$never_apt_log"
+exit 1
+EOF
+chmod +x "$fake_sudo_dir/sudo"
+nvcc_ensure_out="$(PATH="$fake_sudo_dir:$PATH" VLLM_PROJECT_DIR="$fake_cuda_project" ensure_cuda_nvcc)"
+grep -q "Usable CUDA nvcc already present ($fake_venv_cuda)" <<<"$nvcc_ensure_out"
+test ! -e "$never_apt_log"
+
 test "$SERVICE_USER" = "ggs"
 test "$INSTALL_DIR" = "/opt/gguf-switchboard"
 test "$STATE_DIR" = "/var/lib/gguf-switchboard"
@@ -264,7 +313,8 @@ cat >"$tilde_registry" <<'EOF'
 [defaults]
 vllm_project = "~/vllm-runtime"
 EOF
-HOME="$tilde_home" VLLM_PROJECT_DIR="/opt/vllm" configure_vllm_defaults "$tilde_registry"
+UV_BIN="$TMP/no-uv" HOME="$tilde_home" VLLM_PROJECT_DIR="/opt/vllm" \
+    configure_vllm_defaults "$tilde_registry"
 grep -qx "vllm_project = \"$tilde_home/vllm-runtime\"" "$tilde_registry"
 test "$(HOME="$tilde_home" registry_vllm_project "$tilde_registry")" = "$tilde_home/vllm-runtime"
 ! grep -q '~/' "$tilde_registry"
