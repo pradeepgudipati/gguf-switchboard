@@ -50,11 +50,10 @@ const LOAD_TIMEOUT_LLAMA: Duration = Duration::from_secs(120);
 const LOAD_TIMEOUT_VLLM: Duration = Duration::from_secs(300);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
 const HEALTH_POLL: Duration = Duration::from_millis(200);
-/// Probe payloads target 85% of the candidate so per-request template/question
-/// overhead cannot trip the limit by a few tokens, while still exceeding the
-/// previous rung.
-const PAYLOAD_NUMERATOR: u32 = 17;
-const PAYLOAD_DENOMINATOR: u32 = 20;
+/// Fraction of each rung kept as extra token headroom on top of measured
+/// request overhead, so tokenizer boundary effects cannot push a request up to
+/// the batch limit.
+const PROBE_TOKEN_HEADROOM_DIVISOR: u32 = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProbeBackend {
@@ -199,9 +198,15 @@ pub(crate) fn probe_candidates(max_batch: u32) -> Vec<u32> {
     out
 }
 
-/// Token count targeted for the request that exercises `candidate`.
-pub(crate) fn payload_target(candidate: u32) -> u32 {
-    (candidate.saturating_mul(PAYLOAD_NUMERATOR) / PAYLOAD_DENOMINATOR).max(1)
+/// Content token budget for a rung after reserving the measured request
+/// overhead (template/system/instructions) plus a small safety headroom.
+///
+/// The resulting request token count is strictly below `candidate`:
+/// `budget + overhead <= candidate - headroom < candidate`. Returns 0 when
+/// even a minimal request cannot fit below this rung.
+pub(crate) fn payload_budget(candidate: u32, overhead_tokens: u32) -> u32 {
+    let headroom = (candidate / PROBE_TOKEN_HEADROOM_DIVISOR).max(1);
+    candidate.saturating_sub(overhead_tokens.saturating_add(headroom))
 }
 
 /// True when a llama.cpp entry has no explicit batch pin to preserve.
@@ -323,7 +328,6 @@ pub(crate) async fn probe_llama_entry(
         kind,
         &model_name,
         candidates,
-        LOAD_TIMEOUT_LLAMA,
         move |port, candidate| {
             let mut args = base_args.clone();
             args.extend([
@@ -415,7 +419,6 @@ pub(crate) async fn probe_vllm_entry(
         kind,
         &model_name,
         candidates,
-        LOAD_TIMEOUT_VLLM,
         move |port, candidate| {
             let (command, args, ..) =
                 build_vllm_args(&entry_owned, &probe_defaults_owned, &models_dirs, port)
@@ -454,7 +457,6 @@ async fn probe_ladder<F>(
     kind: ProbeModelKind,
     model_name: &str,
     candidates: Vec<u32>,
-    load_timeout: Duration,
     mut build_command: F,
 ) -> Result<Option<BatchProbeOutcome>, String>
 where
@@ -467,45 +469,86 @@ where
         candidates
     );
     let mut last_success: Option<BatchProbeOutcome> = None;
+    let mut endpoint_overheads: Vec<(ProbeEndpoint, u32)> = Vec::new();
     for candidate in candidates {
-        let target = payload_target(candidate);
         println!(
-            "    Trying {} batch {} (payload ~{} tokens, endpoints: {})...",
+            "    Trying {} batch {} (endpoints: {})...",
             backend.label(),
             candidate,
-            target,
             kind.endpoints()
                 .iter()
                 .map(|e| e.label())
                 .collect::<Vec<_>>()
                 .join(", ")
         );
-        match run_candidate(
+        let result = run_candidate(
             client,
             backend,
             kind,
             model_name,
             candidate,
-            load_timeout,
             &mut build_command,
+            &mut endpoint_overheads,
         )
-        .await
-        {
-            Ok(()) => {
-                println!("    ✓ batch {candidate} passed every endpoint");
-                last_success = Some(BatchProbeOutcome {
-                    backend,
-                    value: candidate,
-                    payload_tokens: target,
-                });
-            }
-            Err(detail) => {
-                println!("    ✗ batch {candidate} failed: {detail}");
-                break;
-            }
+        .await;
+        if !record_candidate_result(backend, candidate, result, &mut last_success) {
+            break;
         }
     }
     Ok(last_success)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CandidateSuccess {
+    payload_tokens: u32,
+    max_request_tokens: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CandidateError {
+    /// The backend failed to build, spawn, or become healthy. Larger batch
+    /// sizes cannot fix this, so the ladder stops.
+    Backend(String),
+    /// The backend was healthy but an endpoint rejected the probe request.
+    /// A larger physical batch can make that same request succeed.
+    Endpoint(String),
+}
+
+impl CandidateError {
+    fn detail(&self) -> &str {
+        match self {
+            Self::Backend(detail) | Self::Endpoint(detail) => detail,
+        }
+    }
+}
+
+fn record_candidate_result(
+    backend: ProbeBackend,
+    candidate: u32,
+    result: Result<CandidateSuccess, CandidateError>,
+    last_success: &mut Option<BatchProbeOutcome>,
+) -> bool {
+    match result {
+        Ok(success) => {
+            println!(
+                "    ✓ batch {candidate} passed every endpoint (payload ~{} tokens, max request ~{} tokens)",
+                success.payload_tokens, success.max_request_tokens
+            );
+            *last_success = Some(BatchProbeOutcome {
+                backend,
+                value: candidate,
+                payload_tokens: success.payload_tokens,
+            });
+            true
+        }
+        Err(error) => {
+            println!("    ✗ batch {candidate} failed: {}", error.detail());
+            // An endpoint rejection can be an input-limit error that a larger
+            // physical batch fixes; keep climbing. A backend that failed to
+            // start will not be rescued by an even larger batch.
+            !matches!(error, CandidateError::Backend(_))
+        }
+    }
 }
 
 async fn run_candidate<F>(
@@ -514,19 +557,35 @@ async fn run_candidate<F>(
     kind: ProbeModelKind,
     model_name: &str,
     candidate: u32,
-    load_timeout: Duration,
     build_command: &mut F,
-) -> Result<(), String>
+    endpoint_overheads: &mut Vec<(ProbeEndpoint, u32)>,
+) -> Result<CandidateSuccess, CandidateError>
 where
     F: FnMut(u16, u32) -> Result<(String, Vec<String>), String>,
 {
-    let port = pick_free_port()?;
+    let load_timeout = match backend {
+        ProbeBackend::LlamaCpp => LOAD_TIMEOUT_LLAMA,
+        ProbeBackend::Vllm => LOAD_TIMEOUT_VLLM,
+    };
+    let port = pick_free_port().map_err(CandidateError::Backend)?;
     let base_url = format!("http://127.0.0.1:{port}");
-    let (command, args) = build_command(port, candidate)?;
-    let mut child = spawn_server(&command, &args)?;
+    let (command, args) = build_command(port, candidate).map_err(CandidateError::Backend)?;
+    let mut child = spawn_server(&command, &args).map_err(CandidateError::Backend)?;
     let result = async {
-        wait_until_healthy(client, &mut child, &base_url, load_timeout).await?;
-        exercise_endpoints(client, &base_url, backend, kind, model_name, candidate).await
+        wait_until_healthy(client, &mut child, &base_url, load_timeout)
+            .await
+            .map_err(CandidateError::Backend)?;
+        exercise_endpoints(
+            client,
+            &base_url,
+            backend,
+            kind,
+            model_name,
+            candidate,
+            endpoint_overheads,
+        )
+        .await
+        .map_err(CandidateError::Endpoint)
     }
     .await;
     terminate_server(&mut child).await;
@@ -606,9 +665,11 @@ async fn wait_until_healthy(
     }
 }
 
-/// Exercise one rung: send a payload sized to `candidate` on the primary
-/// endpoint, then the same payload on every secondary endpoint. Smaller rungs
-/// were already verified by earlier ladder iterations and must not be replayed.
+/// Exercise one rung: measure each endpoint's fixed request overhead, build a
+/// payload whose *total* request size stays strictly below `candidate`, then
+/// send it to the primary endpoint and every secondary endpoint once. Smaller
+/// rungs were already verified by earlier ladder iterations and must not be
+/// replayed.
 async fn exercise_endpoints(
     client: &reqwest::Client,
     base_url: &str,
@@ -616,52 +677,172 @@ async fn exercise_endpoints(
     kind: ProbeModelKind,
     model_name: &str,
     candidate: u32,
-) -> Result<(), String> {
-    let primary = kind.primary_endpoint();
-    let target = payload_target(candidate);
-    let text = build_payload_text(client, base_url, backend, target).await;
-    let call = build_probe_call(primary, model_name, &text)?;
-    send_probe_call(client, base_url, &call)
-        .await
-        .map_err(|e| format!("{} at ~{target} tokens: {e}", call.label))?;
+    endpoint_overheads: &mut Vec<(ProbeEndpoint, u32)>,
+) -> Result<CandidateSuccess, String> {
     for endpoint in kind.endpoints() {
-        if *endpoint == primary {
+        if endpoint_overheads
+            .iter()
+            .any(|(known, _)| known == endpoint)
+        {
             continue;
         }
-        let call = build_probe_call(*endpoint, model_name, &text)?;
-        send_probe_call(client, base_url, &call)
-            .await
-            .map_err(|e| format!("{}: {e}", call.label))?;
+        let overhead =
+            measure_endpoint_overhead(client, base_url, backend, *endpoint, model_name).await?;
+        endpoint_overheads.push((*endpoint, overhead));
     }
-    Ok(())
+
+    let overhead_for = |endpoint: ProbeEndpoint| {
+        endpoint_overheads
+            .iter()
+            .find(|(known, _)| *known == endpoint)
+            .map(|(_, overhead)| *overhead)
+            .unwrap_or(0)
+    };
+    let max_overhead = kind
+        .endpoints()
+        .iter()
+        .map(|endpoint| overhead_for(*endpoint))
+        .max()
+        .unwrap_or(0);
+    let budget = payload_budget(candidate, max_overhead);
+    if budget == 0 {
+        return Err(format!(
+            "request overhead ~{max_overhead} tokens leaves no payload below batch {candidate}"
+        ));
+    }
+
+    let (text, payload_tokens) = build_payload_text(client, base_url, backend, budget).await;
+    let primary = kind.primary_endpoint();
+    let mut max_request_tokens = payload_tokens.saturating_add(max_overhead);
+    let mut endpoints = vec![primary];
+    endpoints.extend(
+        kind.endpoints()
+            .iter()
+            .copied()
+            .filter(|endpoint| *endpoint != primary),
+    );
+    for endpoint in endpoints {
+        let call = build_probe_call(endpoint, model_name, &text)?;
+        let body = send_probe_call(client, base_url, &call)
+            .await
+            .map_err(|e| {
+                if endpoint == primary {
+                    format!("{} at ~{payload_tokens} tokens: {e}", call.label)
+                } else {
+                    format!("{}: {e}", call.label)
+                }
+            })?;
+        if let Some(observed) = prompt_tokens_from_response(&body) {
+            max_request_tokens = max_request_tokens.max(observed);
+            if observed >= candidate {
+                return Err(format!(
+                    "{} used {observed} input tokens, not below batch {candidate}",
+                    call.label
+                ));
+            }
+        }
+    }
+    Ok(CandidateSuccess {
+        payload_tokens,
+        max_request_tokens,
+    })
 }
 
-/// Build a payload whose token count is close to `target_tokens` according to
+/// Measure an endpoint's fixed input token overhead by sending a one-token
+/// request and reading the backend-reported prompt token usage.
+async fn measure_endpoint_overhead(
+    client: &reqwest::Client,
+    base_url: &str,
+    backend: ProbeBackend,
+    endpoint: ProbeEndpoint,
+    model_name: &str,
+) -> Result<u32, String> {
+    const TINY: &str = "probe";
+    let tiny_tokens = tokenize_count(client, base_url, backend, TINY)
+        .await
+        .unwrap_or(1)
+        .max(1) as u32;
+    let call = build_probe_call(endpoint, model_name, TINY)?;
+    let body = send_probe_call(client, base_url, &call)
+        .await
+        .map_err(|e| format!("{} token measurement: {e}", call.label))?;
+    let prompt_tokens = prompt_tokens_from_response(&body).ok_or_else(|| {
+        format!(
+            "{} did not report input token usage while measuring overhead",
+            call.label
+        )
+    })?;
+    Ok(prompt_tokens.saturating_sub(tiny_tokens))
+}
+
+fn prompt_tokens_from_response(body: &Value) -> Option<u32> {
+    let usage = body.get("usage")?;
+    for key in ["prompt_tokens", "input_tokens", "total_tokens"] {
+        if let Some(tokens) = usage.get(key).and_then(Value::as_u64) {
+            return u32::try_from(tokens).ok();
+        }
+    }
+    None
+}
+
+/// Build a payload whose token count is at most `target_tokens` according to
 /// the backend's own `/tokenize` endpoint (falls back to a word estimate).
 async fn build_payload_text(
     client: &reqwest::Client,
     base_url: &str,
     backend: ProbeBackend,
     target_tokens: u32,
-) -> String {
+) -> (String, u32) {
     let target = target_tokens.max(1) as usize;
+    let max_words = target.saturating_mul(3).max(1);
     let mut words = target;
     let mut text = "probe ".repeat(words);
-    for _ in 0..3 {
+    let mut measured: Option<usize> = None;
+    for _ in 0..8 {
         let Some(count) = tokenize_count(client, base_url, backend, &text).await else {
             break;
         };
         if count == 0 {
+            measured = Some(0);
             break;
         }
-        if count >= target && count <= target + target / 10 {
+        measured = Some(count);
+        if count == target {
             break;
         }
-        let scaled = ((target as f64) * (words as f64) / (count as f64)).round() as usize;
-        words = scaled.clamp(1, target.saturating_mul(3).max(1));
+        let scaled = ((target as f64) * (words as f64) / (count as f64)).floor() as usize;
+        let next = if count > target {
+            scaled.min(words.saturating_sub(1)).max(1)
+        } else {
+            scaled.min(max_words).max(1)
+        };
+        if next == words {
+            break;
+        }
+        words = next;
         text = "probe ".repeat(words);
+        measured = None;
     }
-    text
+    if measured.is_none() {
+        measured = tokenize_count(client, base_url, backend, &text).await;
+    }
+    let mut tokens = measured.unwrap_or(words).max(1) as u32;
+    // Final guard: never return text that tokenizes above the budget.
+    for _ in 0..4 {
+        if tokens <= target_tokens.max(1) {
+            break;
+        }
+        let target_usize = target_tokens.max(1) as usize;
+        let excess = (tokens as usize).saturating_sub(target_usize);
+        let shrink = ((words * excess) / (tokens as usize)).max(1);
+        words = words.saturating_sub(shrink).max(1);
+        text = "probe ".repeat(words);
+        tokens = tokenize_count(client, base_url, backend, &text)
+            .await
+            .unwrap_or(words)
+            .max(1) as u32;
+    }
+    (text, tokens)
 }
 
 async fn tokenize_count(
@@ -803,7 +984,7 @@ async fn send_probe_call(
     client: &reqwest::Client,
     base_url: &str,
     call: &ProbeCall,
-) -> Result<(), String> {
+) -> Result<Value, String> {
     let response = client
         .post(format!("{base_url}{}", call.path))
         .json(&call.body)
@@ -812,7 +993,8 @@ async fn send_probe_call(
         .map_err(|e| format!("request failed: {e}"))?;
     let status = response.status();
     if status.is_success() {
-        return Ok(());
+        let raw = response.text().await.unwrap_or_default();
+        return Ok(serde_json::from_str(&raw).unwrap_or(Value::Null));
     }
     let raw = response.text().await.unwrap_or_default();
     Err(format!("HTTP {status}: {}", brief_body(&raw)))
@@ -864,21 +1046,26 @@ mod tests {
     }
 
     #[test]
-    fn payload_targets_increase_and_stay_under_candidate() {
+    fn payload_budget_reserves_overhead_and_stays_below_candidate() {
         let mut previous = 0;
         for candidate in [512, 1024, 2048, 4096, 8192, 16384, 32768] {
-            let target = payload_target(candidate);
-            assert!(target < candidate, "{target} must stay below {candidate}");
+            let budget = payload_budget(candidate, 142);
+            assert!(budget > 0, "{candidate} must leave payload room");
             assert!(
-                target > previous,
-                "{target} must exceed previous {previous}"
+                budget + 142 < candidate,
+                "{budget} + 142 overhead must stay below {candidate}"
             );
             assert!(
-                target * 20 + 27 >= candidate * 17,
-                "target should be ~85% of candidate"
+                budget > previous,
+                "{budget} must exceed previous {previous}"
             );
-            previous = target;
+            previous = budget;
         }
+        // The clef-flash failure: batch 512 with ~142 tokens of template
+        // overhead must still target total input below 512.
+        let clef_budget = payload_budget(512, 142);
+        assert!(clef_budget + 142 < 512);
+        assert_eq!(payload_budget(512, 512), 0);
     }
 
     #[test]
@@ -1013,8 +1200,67 @@ mod tests {
         axum::extract::State(seen): axum::extract::State<SeenPayloads>,
         AxumJson(body): AxumJson<Value>,
     ) -> AxumJson<Value> {
-        seen.lock().unwrap().push(count_probe_payload_tokens(&body));
-        AxumJson(json!({"id": "probe", "choices": [], "usage": {}}))
+        let prompt_tokens = count_probe_payload_tokens(&body);
+        seen.lock().unwrap().push(prompt_tokens);
+        AxumJson(json!({
+            "id": "probe",
+            "choices": [],
+            "usage": { "prompt_tokens": prompt_tokens }
+        }))
+    }
+
+    async fn mock_systemone_with_overhead(
+        axum::extract::State(seen): axum::extract::State<SeenPayloads>,
+        AxumJson(body): AxumJson<Value>,
+    ) -> AxumJson<Value> {
+        let payload_tokens = count_probe_payload_tokens(&body);
+        seen.lock().unwrap().push(payload_tokens);
+        AxumJson(json!({
+            "answers": {},
+            "usage": { "input_tokens": payload_tokens + 142, "output_tokens": 0 }
+        }))
+    }
+
+    #[tokio::test]
+    async fn decision_overhead_is_reserved_below_the_rung() {
+        use axum::Router;
+        use axum::routing::post;
+
+        let seen: SeenPayloads = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let router = Router::new()
+            .route("/tokenize", post(mock_tokenize))
+            .route("/v1/systemone", post(mock_systemone_with_overhead))
+            .with_state(seen.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        let client = probe_client().unwrap();
+        let mut overheads = Vec::new();
+
+        let success = exercise_endpoints(
+            &client,
+            &base_url,
+            ProbeBackend::LlamaCpp,
+            ProbeModelKind::Decision,
+            "candidate-model",
+            512,
+            &mut overheads,
+        )
+        .await
+        .unwrap();
+        server.abort();
+
+        let expected = payload_budget(512, 142);
+        assert_eq!(expected, 354);
+        assert_eq!(overheads, vec![(ProbeEndpoint::SystemOne, 142)]);
+        assert_eq!(success.payload_tokens, expected);
+        assert_eq!(success.max_request_tokens, expected + 142);
+        assert!(success.max_request_tokens < 512);
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen, vec![1, expected as usize]);
     }
 
     #[tokio::test]
@@ -1035,26 +1281,71 @@ mod tests {
             let _ = axum::serve(listener, router).await;
         });
         let client = probe_client().unwrap();
+        let mut overheads = Vec::new();
 
-        exercise_endpoints(
+        let success = exercise_endpoints(
             &client,
             &base_url,
             ProbeBackend::LlamaCpp,
             ProbeModelKind::Chat,
             "candidate-model",
             2048,
+            &mut overheads,
         )
         .await
         .unwrap();
         server.abort();
 
         let seen = seen.lock().unwrap().clone();
-        let expected = payload_target(2048) as usize;
+        let expected = payload_budget(2048, 0) as usize;
+        let probed: Vec<usize> = seen.into_iter().filter(|&tokens| tokens > 1).collect();
         assert_eq!(
-            seen,
+            probed,
             vec![expected; 4],
             "each endpoint must receive only the candidate-sized payload once"
         );
+        assert_eq!(success.payload_tokens, expected as u32);
+        assert!(success.max_request_tokens < 2048);
+    }
+
+    #[test]
+    fn endpoint_failure_does_not_stop_larger_rungs() {
+        let ok = || CandidateSuccess {
+            payload_tokens: 850,
+            max_request_tokens: 992,
+        };
+        let mut last_success = None;
+        assert!(
+            record_candidate_result(
+                ProbeBackend::LlamaCpp,
+                512,
+                Err(CandidateError::Endpoint(
+                    "decision-systemone at ~435 tokens: input too large".to_string()
+                )),
+                &mut last_success,
+            ),
+            "a request rejected at a small rung must not abort the ladder"
+        );
+        assert_eq!(last_success, None);
+        assert!(record_candidate_result(
+            ProbeBackend::LlamaCpp,
+            1024,
+            Ok(ok()),
+            &mut last_success,
+        ));
+        assert_eq!(last_success.as_ref().unwrap().value, 1024);
+        assert!(
+            !record_candidate_result(
+                ProbeBackend::LlamaCpp,
+                2048,
+                Err(CandidateError::Backend(
+                    "backend exited before healthy".into()
+                )),
+                &mut last_success,
+            ),
+            "a backend startup failure stops the ladder"
+        );
+        assert_eq!(last_success.as_ref().unwrap().value, 1024);
     }
 
     #[tokio::test]
@@ -1108,7 +1399,8 @@ mod tests {
         let client = probe_client().unwrap();
 
         for backend in [ProbeBackend::LlamaCpp, ProbeBackend::Vllm] {
-            let text = build_payload_text(&client, &base_url, backend, 100).await;
+            let (text, tokens) = build_payload_text(&client, &base_url, backend, 100).await;
+            assert_eq!(tokens, 100, "{backend:?}");
             assert_eq!(text.split_whitespace().count(), 100, "{backend:?}");
             for endpoint in [ProbeEndpoint::SystemOne, ProbeEndpoint::Embeddings] {
                 let call = build_probe_call(endpoint, "probe", &text).unwrap();
