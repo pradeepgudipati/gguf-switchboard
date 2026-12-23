@@ -57,6 +57,8 @@ mod tests {
             mtp: false,
             context_auto: false,
             kv_bytes_per_token: None,
+            batch_size: None,
+            ubatch_size: None,
         }
     }
 

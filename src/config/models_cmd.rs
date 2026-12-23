@@ -935,7 +935,7 @@ fn render_files_report(repo: &str, entries: &[HfTreeEntry], hw: &HardwareCtx) ->
 
 // ── models pull ──────────────────────────────────────────────────────────────
 
-/// `gguf-switchboard models pull <repo-id> [--quant Q4_K_M] [--dir /path] [--no-bench]`
+/// `gguf-switchboard models pull <repo-id> [--quant Q4_K_M] [--dir /path] [--no-bench] [--no-probe]`
 /// `gguf-switchboard models pull vllm <repo-id> [--dir /path] [--draft <repo>] ...`
 pub async fn cmd_pull(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if args.get(1).is_some_and(|a| a == "vllm") {
@@ -948,6 +948,7 @@ pub async fn cmd_pull(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
     let mut models_file: Option<String> = None;
     let mut connections: u16 = 8;
     let mut no_bench = false;
+    let mut no_probe = false;
     let mut fit_dry_run = false;
 
     let mut i = 1; // args[0] is "pull"
@@ -987,6 +988,10 @@ pub async fn cmd_pull(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
             }
             "--no-bench" => {
                 no_bench = true;
+                i += 1;
+            }
+            "--no-probe" => {
+                no_probe = true;
                 i += 1;
             }
             "--fit-dry-run" => {
@@ -1282,6 +1287,36 @@ pub async fn cmd_pull(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
         return Ok(());
     }
 
+    // Adaptive batch probe: launch a temporary llama-server on an increasing
+    // -b/-ub ladder (512 → 8192) with payloads sized to match, and persist the
+    // highest verified rung. This lifts decision models off llama.cpp's 512
+    // physical-batch default. Best-effort: a missing server never blocks pull.
+    let probe_outcome = if no_probe {
+        None
+    } else {
+        let probe_entry_cfg = super::models_registry::RegistryEntry {
+            alias: alias.clone(),
+            file: file_ref.clone(),
+            kind: Some(kind.clone()),
+            ..Default::default()
+        };
+        match super::batch_probe::probe_llama_entry(
+            &probe_entry_cfg,
+            &downloaded,
+            &gguf_meta,
+            &registry.defaults,
+            false,
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                eprintln!("⚠ Batch probe skipped: {error}");
+                None
+            }
+        }
+    };
+
     // Merge into an existing vLLM-only entry with the same derived alias
     // (e.g. this model was already pulled via `models pull vllm`), rather
     // than creating a second, disconnected registry entry. `backend` stays
@@ -1298,6 +1333,9 @@ pub async fn cmd_pull(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
             Some(((selected.total_bytes as f64 / 1_000_000_000.0).ceil() as u32).max(1))
         });
         existing.mtp = existing.mtp.or(pulled_mtp);
+        if let Some(outcome) = probe_outcome.clone() {
+            super::batch_probe::apply_outcome(existing, &outcome);
+        }
         let alias = existing.alias.clone();
         registry.write(&registry_path)?;
         println!(
@@ -1312,7 +1350,7 @@ pub async fn cmd_pull(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
     let used_aliases: HashSet<String> = registry.models.iter().map(|e| e.alias.clone()).collect();
     let alias = dedupe_alias(&alias, &used_aliases);
 
-    let entry = pulled_entry(
+    let mut entry = pulled_entry(
         &alias,
         &file_ref,
         &kind,
@@ -1320,6 +1358,9 @@ pub async fn cmd_pull(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
         selected.total_bytes,
         pulled_mtp,
     );
+    if let Some(outcome) = probe_outcome {
+        super::batch_probe::apply_outcome(&mut entry, &outcome);
+    }
     registry.models.push(entry);
 
     registry.write(&registry_path)?;
@@ -1333,7 +1374,7 @@ pub async fn cmd_pull(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
 /// `gguf-switchboard models pull vllm <repo-id> [--dir /path] [--registry /path]
 ///     [--draft <repo>] [--num-speculative-tokens N] [--attention-backend NAME]
 ///     [--tensor-parallel-size N] [--gpu-memory-utilization F] [--served-model-name NAME]
-///     [--connections N] [--force]`
+///     [--connections N] [--no-probe] [--force]`
 ///
 /// Downloads a safetensors repo (weights + config/tokenizer files) into a
 /// `vllm-models` directory sibling to the GGUF models dir, detects
@@ -1353,6 +1394,7 @@ async fn cmd_pull_vllm(args: &[String]) -> Result<(), Box<dyn std::error::Error>
     let mut tensor_parallel_size: Option<u32> = None;
     let mut gpu_memory_utilization: Option<f32> = None;
     let mut served_model_name: Option<String> = None;
+    let mut no_probe = false;
     let mut force = false;
 
     let mut i = 1; // args[0] is "vllm"
@@ -1399,6 +1441,10 @@ async fn cmd_pull_vllm(args: &[String]) -> Result<(), Box<dyn std::error::Error>
             }
             "--force" => {
                 force = true;
+                i += 1;
+            }
+            "--no-probe" => {
+                no_probe = true;
                 i += 1;
             }
             arg if arg.starts_with('-') => {
@@ -1622,23 +1668,39 @@ async fn cmd_pull_vllm(args: &[String]) -> Result<(), Box<dyn std::error::Error>
     // creating a second, disconnected registry entry: `backend` is left
     // unset so expand() auto-prefers vLLM, falling back to the existing
     // GGUF source only if vLLM's weights don't fit this hardware.
-    if let Some(existing) = registry.models.iter_mut().find(|e| e.alias == alias) {
-        existing.vllm_file = Some(vllm_dest_str);
-        existing.vllm_hf_repo = Some(repo.clone());
-        existing.min_vram_gb = existing.min_vram_gb.or(min_vram_gb);
-        existing.quantization = meta.quantization.clone().or(existing.quantization.clone());
-        existing.attention_backend = attention_backend.or(existing.attention_backend.clone());
-        existing.draft_model = resolved_draft
-            .or(meta.draft_model.clone())
-            .or(existing.draft_model.clone());
-        existing.num_speculative_tokens = num_speculative_tokens
-            .or(meta.num_speculative_tokens)
-            .or(existing.num_speculative_tokens);
-        existing.tensor_parallel_size = tensor_parallel_size.or(existing.tensor_parallel_size);
-        existing.gpu_memory_utilization =
-            gpu_memory_utilization.or(existing.gpu_memory_utilization);
-        existing.served_model_name = served_model_name.or(existing.served_model_name.clone());
-        existing.max_context_length = existing.max_context_length.or(meta.max_position_embeddings);
+    if let Some(existing_idx) = registry.models.iter().position(|e| e.alias == alias) {
+        {
+            let existing = &mut registry.models[existing_idx];
+            existing.vllm_file = Some(vllm_dest_str);
+            existing.vllm_hf_repo = Some(repo.clone());
+            existing.min_vram_gb = existing.min_vram_gb.or(min_vram_gb);
+            existing.quantization = meta.quantization.clone().or(existing.quantization.clone());
+            existing.attention_backend = attention_backend.or(existing.attention_backend.clone());
+            existing.draft_model = resolved_draft
+                .or(meta.draft_model.clone())
+                .or(existing.draft_model.clone());
+            existing.num_speculative_tokens = num_speculative_tokens
+                .or(meta.num_speculative_tokens)
+                .or(existing.num_speculative_tokens);
+            existing.tensor_parallel_size = tensor_parallel_size.or(existing.tensor_parallel_size);
+            existing.gpu_memory_utilization =
+                gpu_memory_utilization.or(existing.gpu_memory_utilization);
+            existing.served_model_name = served_model_name.or(existing.served_model_name.clone());
+            existing.max_context_length =
+                existing.max_context_length.or(meta.max_position_embeddings);
+        }
+        if !no_probe {
+            let probe_entry_cfg = registry.models[existing_idx].clone();
+            match super::batch_probe::probe_vllm_entry(&probe_entry_cfg, &registry.defaults, false)
+                .await
+            {
+                Ok(Some(outcome)) => {
+                    super::batch_probe::apply_outcome(&mut registry.models[existing_idx], &outcome)
+                }
+                Ok(None) => {}
+                Err(error) => eprintln!("⚠ vLLM batch probe skipped: {error}"),
+            }
+        }
         registry.write(&registry_path)?;
         println!(
             "✓ Merged vLLM source into existing alias: {alias} (registry: {registry_path}) \
@@ -1652,7 +1714,7 @@ async fn cmd_pull_vllm(args: &[String]) -> Result<(), Box<dyn std::error::Error>
     let used_aliases: HashSet<String> = registry.models.iter().map(|e| e.alias.clone()).collect();
     let alias = dedupe_alias(&alias, &used_aliases);
 
-    let entry = RegistryEntry {
+    let mut entry = RegistryEntry {
         alias: alias.clone(),
         display_name: Some(display_name_from_alias(&alias)),
         kind: Some(kind.clone()),
@@ -1670,6 +1732,13 @@ async fn cmd_pull_vllm(args: &[String]) -> Result<(), Box<dyn std::error::Error>
         max_context_length: meta.max_position_embeddings,
         ..Default::default()
     };
+    if !no_probe {
+        match super::batch_probe::probe_vllm_entry(&entry, &registry.defaults, false).await {
+            Ok(Some(outcome)) => super::batch_probe::apply_outcome(&mut entry, &outcome),
+            Ok(None) => {}
+            Err(error) => eprintln!("⚠ vLLM batch probe skipped: {error}"),
+        }
+    }
     registry.models.push(entry);
     registry.write(&registry_path)?;
     println!("✓ Registered as: {alias} (vLLM source, registry: {registry_path})");
@@ -2789,7 +2858,7 @@ fn parse_connections(value: &str) -> Result<u16, &'static str> {
 
 /// `(effective, override)` VRAM for CLI previews, read from `config.toml`
 /// without loading the model registry. A missing or unreadable file means auto.
-fn vram_from_config(config_path: &Path) -> (u32, Option<u32>) {
+pub(crate) fn vram_from_config(config_path: &Path) -> (u32, Option<u32>) {
     let configured = std::fs::read_to_string(config_path)
         .ok()
         .and_then(|raw| toml::from_str::<toml::Value>(&raw).ok())
@@ -3267,7 +3336,7 @@ fn warn_on_stray_registries(resolved: &str) {
     }
 }
 
-fn resolve_config_toml_path() -> PathBuf {
+pub(crate) fn resolve_config_toml_path() -> PathBuf {
     if let Ok(dir) = std::env::var("GGUF_SWITCHBOARD_CONFIG_DIR") {
         let path = PathBuf::from(dir).join("config.toml");
         if path.is_file() {

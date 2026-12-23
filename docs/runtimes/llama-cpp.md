@@ -42,7 +42,8 @@ backend = "llama.cpp"
 | `chat_template_file` | Path to a Jinja chat template passed as `--chat-template-file` | embedded template |
 | `reasoning_format` | llama-server `--reasoning-format` value (`deepseek`, `none`, …) | none |
 | `kv_cache_type` | Per-model KV cache type override (`q8_0`, `q4_0`, …) | fps16/auto |
-| `batch_size` / `ubatch_size` | Logical batch (`-b`) and physical micro-batch (`-ub`); embedding models default to 2048 | llama.cpp default |
+| `batch_size` / `ubatch_size` | Logical batch (`-b`) and physical micro-batch (`-ub`), llama.cpp. All models are probed at `models pull`/`models register` time on an increasing ladder and the highest verified value is persisted. Embedding/reranker unprobed defaults: 2048. | 2048 for pooling; llama.cpp built-in (512 `-ub`) otherwise |
+| `max_num_batched_tokens` | vLLM `--max-num-batched-tokens`; probe-selected for vLLM models. | vLLM default |
 | `extra_args` | Additional llama-server flags | [] |
 
 When a GGUF contains a drafting head, registration sets `mtp = true` and launches with `--spec-type draft-mtp --spec-draft-n-max 3 --parallel 1 -fa on`. Flags in `extra_args` win; if `llama-server` rejects MTP, the model is retried once without it.

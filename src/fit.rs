@@ -339,6 +339,11 @@ pub struct ModelSummary {
     pub context_auto: bool,
     /// f16 KV-cache bytes per context token, when the GGUF shape is known.
     pub kv_bytes_per_token: Option<u64>,
+    /// Explicit/probed batch size from the registry (`-b`). Pooling models use
+    /// these directly instead of the VRAM tier defaults.
+    pub pinned_batch_size: Option<u32>,
+    /// Explicit/probed physical micro-batch from the registry (`-ub`).
+    pub pinned_ubatch_size: Option<u32>,
 }
 
 /// Parse a llama.cpp split shard filename into `(prefix, index, total)`.
@@ -447,6 +452,8 @@ impl ModelSummary {
             mtp: false,
             context_auto: false,
             kv_bytes_per_token: None,
+            pinned_batch_size: None,
+            pinned_ubatch_size: None,
         }
     }
 
@@ -467,6 +474,13 @@ impl ModelSummary {
     /// Set the per-model minimum context floor (`RegistryEntry.ctx`).
     pub fn with_context_floor(mut self, floor: Option<u32>) -> Self {
         self.context_floor = floor;
+        self
+    }
+
+    /// Pin explicit/probed batch sizes (`RegistryEntry.batch_size` / `ubatch_size`).
+    pub fn with_pinned_batch(mut self, batch: Option<u32>, ubatch: Option<u32>) -> Self {
+        self.pinned_batch_size = batch;
+        self.pinned_ubatch_size = ubatch;
         self
     }
 }
@@ -1431,10 +1445,13 @@ fn build_fallback_ladder(
                     .get(step_idx)
                     .copied()
                     .unwrap_or(crate::batch::EMBEDDING_BATCH_FLOOR);
-                let (batch, ubatch) = crate::batch::clamp_embedding_batch(
-                    batch,
-                    default_ubatch.unwrap_or(batch).min(batch),
-                );
+                let raw_ubatch = default_ubatch.unwrap_or(batch).min(batch);
+                let (batch, ubatch) =
+                    if model.pinned_batch_size.is_some() || model.pinned_ubatch_size.is_some() {
+                        (batch, raw_ubatch)
+                    } else {
+                        crate::batch::clamp_embedding_batch(batch, raw_ubatch)
+                    };
                 (Some(batch), Some(ubatch))
             } else {
                 (None, None)
@@ -1505,6 +1522,23 @@ fn compute_embedding_batch_sizes(
 ) -> (Option<u32>, Option<u32>, Vec<u32>) {
     if !is_embedding(model) {
         return (None, None, Vec::new());
+    }
+
+    // Probed or operator-pinned values are already verified on this model and
+    // must not be overridden by (or clamped up to) the generic VRAM tiers.
+    if model.pinned_batch_size.is_some() || model.pinned_ubatch_size.is_some() {
+        let (default_batch, default_ubatch) = crate::batch::embedding_batch_defaults();
+        let batch = model.pinned_batch_size.unwrap_or(default_batch);
+        let ubatch = model
+            .pinned_ubatch_size
+            .unwrap_or(default_ubatch)
+            .min(batch);
+        let steps = vec![batch];
+        debug!(
+            batch,
+            ubatch, "Using pinned embedding batch sizes from registry/probe"
+        );
+        return (Some(batch), Some(ubatch), steps);
     }
 
     let headroom_mb = hardware
@@ -1905,6 +1939,8 @@ mod tests {
             mtp: false,
             context_auto: false,
             kv_bytes_per_token: None,
+            pinned_batch_size: None,
+            pinned_ubatch_size: None,
         }
     }
 
@@ -1924,6 +1960,8 @@ mod tests {
             mtp: false,
             context_auto: false,
             kv_bytes_per_token: None,
+            pinned_batch_size: None,
+            pinned_ubatch_size: None,
         }
     }
 
@@ -1943,6 +1981,8 @@ mod tests {
             mtp: false,
             context_auto: false,
             kv_bytes_per_token: None,
+            pinned_batch_size: None,
+            pinned_ubatch_size: None,
         }
     }
 
@@ -2221,6 +2261,16 @@ mod tests {
         let plan = planner.current_plan();
         assert_eq!(plan.batch_size, None);
         assert_eq!(plan.ubatch_size, None);
+    }
+
+    #[test]
+    fn pinned_embedding_batch_overrides_vram_tier() {
+        let hw = single_gpu_hardware(); // default tier would pick 4096
+        let model = embedding_model().with_pinned_batch(Some(1024), Some(1024));
+        let planner = FitPlanner::new(hw, model, FitConfig::default());
+        let plan = planner.current_plan();
+        assert_eq!(plan.batch_size, Some(1024));
+        assert_eq!(plan.ubatch_size, Some(1024));
     }
 
     #[test]

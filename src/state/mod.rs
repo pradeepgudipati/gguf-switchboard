@@ -57,6 +57,67 @@ impl AppState {
         }
     }
 
+    /// Persist a runtime-adapted batch limit and log it. Called by the
+    /// request-failure observer; best-effort persistence so a read-only
+    /// registry never breaks the in-memory adaptation.
+    pub async fn adapt_batch_from_failure(
+        &self,
+        model_id: &str,
+        required_tokens: u32,
+    ) -> Option<(String, u32)> {
+        let (backend, value) = match self
+            .scheduler
+            .adapt_batch_for_request(model_id, required_tokens)
+            .await
+        {
+            Ok(Some(change)) => change,
+            Ok(None) => return None,
+            Err(error) => {
+                warn!(
+                    model = %model_id,
+                    error = %error,
+                    "Adaptive batch raise failed"
+                );
+                return None;
+            }
+        };
+
+        if let Some(models_file) = self.models_file.as_deref() {
+            match ModelsRegistry::load(models_file) {
+                Ok(mut registry) => {
+                    if let Some(entry) = registry.models.iter_mut().find(|e| e.alias == model_id) {
+                        if backend == "vllm" {
+                            entry.max_num_batched_tokens = Some(value);
+                        } else {
+                            entry.batch_size = Some(value);
+                            entry.ubatch_size = Some(value);
+                        }
+                        if let Err(error) = registry.write(models_file) {
+                            warn!(
+                                model = %model_id,
+                                error = %error,
+                                "Could not persist adapted batch limit to registry"
+                            );
+                        }
+                    }
+                }
+                Err(error) => warn!(
+                    model = %model_id,
+                    error = %error,
+                    "Could not load registry to persist adapted batch limit"
+                ),
+            }
+        }
+        warn!(
+            model = %model_id,
+            backend = %backend,
+            limit = value,
+            required_tokens,
+            "Adaptive batch limit raised after request failure; model will reload with new flags"
+        );
+        Some((backend, value))
+    }
+
     /// Rescan model dirs, enrich metadata from Hugging Face, persist registry, hot-swap live models.
     pub async fn refresh_models(&self) -> Result<RescanResult, RuntimeError> {
         let _guard = self.refresh_lock.lock().await;

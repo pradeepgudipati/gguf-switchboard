@@ -123,6 +123,10 @@ pub struct RegistryEntry {
     /// for prompt processing. Must be <= batch_size. Critical for embedding models.
     #[serde(default)]
     pub ubatch_size: Option<u32>,
+    /// vLLM `--max-num-batched-tokens`: max tokens scheduled per iteration.
+    /// Persisted by the adaptive pull/register probe for vLLM models.
+    #[serde(default)]
+    pub max_num_batched_tokens: Option<u32>,
     /// Path to a Jinja chat template file, passed as `--chat-template-file`.
     /// Overrides the model's embedded template (and the built-in Llama 3.1
     /// `llama3` auto-injection) — for models that ship a broken or missing
@@ -215,6 +219,7 @@ impl Default for RegistryEntry {
             kv_cache_type: None,
             batch_size: None,
             ubatch_size: None,
+            max_num_batched_tokens: None,
             chat_template_file: None,
             reasoning_format: None,
             ctx: None,
@@ -1708,6 +1713,7 @@ impl ModelsRegistry {
                     kv_cache_type: existing.kv_cache_type.clone(),
                     batch_size: existing.batch_size,
                     ubatch_size: existing.ubatch_size,
+                    max_num_batched_tokens: existing.max_num_batched_tokens,
                     chat_template_file: existing.chat_template_file.clone(),
                     reasoning_format: existing.reasoning_format.clone(),
                     ctx: existing.ctx,
@@ -2160,7 +2166,8 @@ impl ModelsRegistry {
                         args.extend(["-ngl".to_string(), ngl.to_string()]);
                     }
                     let effective_kind = entry.effective_kind();
-                    if effective_kind == "embedding" || effective_kind == "reranker" {
+                    let pooling = effective_kind == "embedding" || effective_kind == "reranker";
+                    if pooling {
                         // Reranker (cross-encoder) models are served through llama-server's
                         // pooling/rerank path too, so they need the same `--embeddings`
                         // enablement plus the dedicated `--reranking` flag for `/rerank`.
@@ -2168,9 +2175,15 @@ impl ModelsRegistry {
                         if effective_kind == "reranker" {
                             args.push("--reranking".to_string());
                         }
-                        // Add batch size flags for pooling models if not already configured.
-                        // This prevents "input exceeds physical batch size" errors with large inputs.
-                        if !crate::batch::has_batch_flags(&args) {
+                    }
+                    // Batch size flags. Pooling models always get planner/default
+                    // values (llama.cpp embeds a sequence in one micro-batch, so a
+                    // short `-ub` breaks every longer input). Generative/decision
+                    // models get them only when an explicit pin or the adaptive
+                    // pull/register probe (`batch_size`/`ubatch_size`) persisted a
+                    // verified value; otherwise llama.cpp defaults remain.
+                    if !crate::batch::has_batch_flags(&args) {
+                        if pooling {
                             // Each override stands on its own: pinning only
                             // `batch_size` used to silently discard it and fall
                             // back to both defaults, because the old match
@@ -2181,6 +2194,17 @@ impl ModelsRegistry {
                             // llama-server rejects `-ub` larger than `-b`.
                             let ubatch_size =
                                 entry.ubatch_size.unwrap_or(default_ubatch).min(batch_size);
+                            args.push("-b".to_string());
+                            args.push(batch_size.to_string());
+                            args.push("-ub".to_string());
+                            args.push(ubatch_size.to_string());
+                        } else if entry.batch_size.is_some() || entry.ubatch_size.is_some() {
+                            let batch_size = entry
+                                .batch_size
+                                .or(entry.ubatch_size)
+                                .expect("checked at least one batch field");
+                            let ubatch_size =
+                                entry.ubatch_size.unwrap_or(batch_size).min(batch_size);
                             args.push("-b".to_string());
                             args.push(batch_size.to_string());
                             args.push("-ub".to_string());
@@ -2205,7 +2229,6 @@ impl ModelsRegistry {
                     let has_head = gguf_meta
                         .as_ref()
                         .is_some_and(GgufMetadata::has_drafting_head);
-                    let pooling = effective_kind == "embedding" || effective_kind == "reranker";
                     if !pooling && entry.mtp.unwrap_or(has_head) {
                         mtp = add_mtp_flags(&mut args);
                     }
@@ -2266,6 +2289,8 @@ impl ModelsRegistry {
                 },
                 runtime_profile: None,
                 mtp,
+                batch_size: entry.batch_size,
+                ubatch_size: entry.ubatch_size,
                 context_auto: entry.context_size.is_none()
                     && !args_have_flag(&effective_extra_args(entry), CONTEXT_FLAGS),
                 kv_bytes_per_token: kv_bytes,
@@ -2377,7 +2402,7 @@ fn resolve_backend_and_weights(
 /// `(command, args, block_count, max_context_from_gguf, model_fingerprint)` —
 /// shared by both the llama.cpp and vLLM branches of `expand()`'s per-entry
 /// build step (the last three are always `None` for vLLM).
-type BackendArgsResult = Result<
+pub(crate) type BackendArgsResult = Result<
     (
         String,
         Vec<String>,
@@ -2388,7 +2413,7 @@ type BackendArgsResult = Result<
     RuntimeError,
 >;
 
-fn build_vllm_args(
+pub(crate) fn build_vllm_args(
     entry: &RegistryEntry,
     defaults: &RegistryDefaults,
     models_dirs: &[PathBuf],
@@ -2466,6 +2491,10 @@ fn build_vllm_args(
         args.push("--gpu-memory-utilization".to_string());
         args.push(gmu.to_string());
     }
+    if let Some(max_batched) = entry.max_num_batched_tokens {
+        args.push("--max-num-batched-tokens".to_string());
+        args.push(max_batched.to_string());
+    }
     args.extend(entry.extra_args.clone());
 
     Ok((defaults.vllm_command.clone(), args, None, None, None))
@@ -2492,7 +2521,7 @@ fn args_have_flag(args: &[String], names: &[&str]) -> bool {
 /// operator (returns false); otherwise each of the draft-count, `--parallel`
 /// and flash-attention flags is added only when absent. Returns true when
 /// switchboard enabled MTP.
-fn add_mtp_flags(args: &mut Vec<String>) -> bool {
+pub(crate) fn add_mtp_flags(args: &mut Vec<String>) -> bool {
     if args_have_flag(args, &["--spec-type"]) {
         return false;
     }
@@ -2556,7 +2585,7 @@ fn strip_fit_flag_pairs_from_slice(extra_args: &mut Vec<String>) {
 /// Force llama.cpp's built-in `llama3` template unless the user already set
 /// one — either via `extra_args` directly, or via the typed `chat_template_file`
 /// field, which takes priority. Also appends `--reasoning-format` when set.
-fn effective_extra_args(entry: &RegistryEntry) -> Vec<String> {
+pub(crate) fn effective_extra_args(entry: &RegistryEntry) -> Vec<String> {
     let mut args = entry.extra_args.clone();
 
     if let Some(path) = &entry.chat_template_file {
@@ -3899,6 +3928,77 @@ mod tests {
         assert!(
             !chat_cfg.args.contains(&"-ub".to_string()),
             "Chat model must NOT have -ub flag"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn expand_applies_probed_batch_flags_to_non_pooling_models() {
+        let dir = std::env::temp_dir().join("gguf-switchboard-nonpool-batch-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let decision_path = dir.join("bespoke-nimble-9b-v3.gguf");
+        let chat_path = dir.join("plain-chat.gguf");
+        write_minimal_gguf(&decision_path, "llama");
+        write_minimal_gguf(&chat_path, "llama");
+
+        let registry = ModelsRegistry {
+            version: 1,
+            defaults: RegistryDefaults {
+                models_dir: dir.to_string_lossy().into_owned(),
+                base_port: 9500,
+                ..RegistryDefaults::default()
+            },
+            auto_discover: false,
+            models: vec![
+                RegistryEntry {
+                    alias: "bespoke-nimble-9b-v3".to_string(),
+                    file: "bespoke-nimble-9b-v3.gguf".to_string(),
+                    kind: Some("decision".to_string()),
+                    batch_size: Some(4096),
+                    ubatch_size: Some(4096),
+                    ..Default::default()
+                },
+                RegistryEntry {
+                    alias: "plain-chat".to_string(),
+                    file: "plain-chat.gguf".to_string(),
+                    kind: Some("chat".to_string()),
+                    batch_size: Some(2048),
+                    // `-ub` larger than `-b` is rejected by llama-server; clamp.
+                    ubatch_size: Some(4096),
+                    ..Default::default()
+                },
+            ],
+        };
+
+        let models = registry.expand("llama.cpp", 12, None).unwrap();
+        let decision = models.get("bespoke-nimble-9b-v3").unwrap();
+        assert!(
+            decision
+                .args
+                .windows(2)
+                .any(|w| w[0] == "-b" && w[1] == "4096"),
+            "decision args: {:?}",
+            decision.args
+        );
+        assert!(
+            decision
+                .args
+                .windows(2)
+                .any(|w| w[0] == "-ub" && w[1] == "4096"),
+            "decision args: {:?}",
+            decision.args
+        );
+
+        let chat = models.get("plain-chat").unwrap();
+        assert!(chat.args.windows(2).any(|w| w[0] == "-b" && w[1] == "2048"));
+        assert!(
+            chat.args
+                .windows(2)
+                .any(|w| w[0] == "-ub" && w[1] == "2048"),
+            "chat args: {:?}",
+            chat.args
         );
 
         std::fs::remove_dir_all(&dir).ok();

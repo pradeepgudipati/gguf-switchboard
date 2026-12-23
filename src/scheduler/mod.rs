@@ -695,6 +695,70 @@ impl Scheduler {
         self.inner.models.read().get(model_id).cloned()
     }
 
+    /// Live adaptive feedback for a request that failed because the configured
+    /// batch/micro-batch window was too small. Raises the model's limit (up to
+    /// its context/adaptive ceiling), unloads the resident process so the next
+    /// request reloads with the new flags, and returns `(backend, new_limit)`
+    /// for the caller to persist/log.
+    pub async fn adapt_batch_for_request(
+        &self,
+        model_id: &str,
+        required_tokens: u32,
+    ) -> Result<Option<(String, u32)>, RuntimeError> {
+        let _guard = self.inner.load_lock.lock().await;
+        let (backend, new_value) = {
+            let mut models = self.inner.models.write();
+            let Some(cfg) = models.get_mut(model_id) else {
+                return Ok(None);
+            };
+            let backend = cfg.backend.clone();
+            let (current, ceiling) = if backend == "vllm" {
+                let current =
+                    crate::batch::get_vllm_max_num_batched_tokens(&cfg.args).unwrap_or(2048);
+                let ceiling = crate::fit::vllm_max_model_len_from_args(&cfg.args)
+                    .or(cfg.max_context_length)
+                    .unwrap_or(crate::batch::MAX_ADAPTIVE_BATCH)
+                    .min(crate::batch::MAX_ADAPTIVE_BATCH);
+                (current, ceiling)
+            } else {
+                let current = crate::batch::get_ubatch_size(&cfg.args).unwrap_or(512);
+                let ceiling = crate::context::get_context_size(&cfg.args)
+                    .or(cfg.max_context_length)
+                    .unwrap_or(crate::batch::MAX_ADAPTIVE_BATCH)
+                    .min(crate::batch::MAX_ADAPTIVE_BATCH);
+                (current, ceiling)
+            };
+            let Some(next) = crate::batch::next_batch_target(current, required_tokens, ceiling)
+            else {
+                return Ok(None);
+            };
+            if backend == "vllm" {
+                cfg.args = crate::batch::with_vllm_max_num_batched_tokens(&cfg.args, next);
+            } else {
+                cfg.args = crate::batch::with_ubatch_size(
+                    &crate::batch::with_batch_size(&cfg.args, next),
+                    next,
+                );
+                cfg.batch_size = Some(next);
+                cfg.ubatch_size = Some(next);
+            }
+            (backend, next)
+        };
+
+        self.inner.runtime_args.write().await.remove(model_id);
+        let loaded = self.inner.loaded.read().await.clone();
+        if loaded.as_deref() == Some(model_id) {
+            let _ = self.unload_model_no_drain(model_id).await;
+            self.clear_loaded_slot().await;
+        } else {
+            let mut backs = self.inner.backends.write().await;
+            if let Some(backend) = backs.remove(model_id) {
+                let _ = backend.unload().await;
+            }
+        }
+        Ok(Some((backend, new_value)))
+    }
+
     /// The most recent tool-call probe verdict for `model_id`, if the model
     /// has ever been loaded and probed. `None` means the model has never
     /// been loaded (not the same as `Skipped`, which means it loaded but
@@ -1435,6 +1499,7 @@ impl SchedulerInner {
         )
         .with_kind(&model_cfg.kind)
         .with_context_floor(model_cfg.ctx_floor)
+        .with_pinned_batch(model_cfg.batch_size, model_cfg.ubatch_size)
         .with_sizing(
             model_cfg.mtp,
             model_cfg.context_auto,
@@ -2255,6 +2320,49 @@ mod review_fix_tests {
         model.mtp = true;
         config.startup_timeout = 1;
         config
+    }
+
+    #[tokio::test]
+    async fn adapt_batch_for_request_raises_llama_and_vllm_limits() {
+        let mut config = registry_like_config();
+        let vllm: ModelConfig = toml::from_str(
+            r#"
+            backend = "vllm"
+            display_name = "v"
+            command = "uv"
+            args = ["run", "vllm", "serve", "/models/v", "--max-model-len", "32768"]
+            backend_url = "http://127.0.0.1:2/v1"
+            health_url = "http://127.0.0.1:2/health"
+            "#,
+        )
+        .unwrap();
+        config.models.insert("vllm-model".into(), vllm);
+        let scheduler = Scheduler::new(config).await.unwrap();
+
+        let adapted = scheduler
+            .adapt_batch_for_request("qwen", 3300)
+            .await
+            .unwrap()
+            .expect("llama adaptation");
+        assert_eq!(adapted.0, "llama.cpp");
+        assert_eq!(adapted.1, 4096);
+        let qwen = scheduler.model_config("qwen").unwrap();
+        assert_eq!(crate::batch::get_batch_size(&qwen.args), Some(4096));
+        assert_eq!(crate::batch::get_ubatch_size(&qwen.args), Some(4096));
+        assert_eq!(qwen.batch_size, Some(4096));
+
+        let adapted = scheduler
+            .adapt_batch_for_request("vllm-model", 3300)
+            .await
+            .unwrap()
+            .expect("vllm adaptation");
+        assert_eq!(adapted.0, "vllm");
+        assert_eq!(adapted.1, 4096);
+        let vllm = scheduler.model_config("vllm-model").unwrap();
+        assert_eq!(
+            crate::batch::get_vllm_max_num_batched_tokens(&vllm.args),
+            Some(4096)
+        );
     }
 
     #[tokio::test]

@@ -399,9 +399,10 @@ Search prints SUPPORTED/FIT/MODE/SPEED/BALANCED/PRECISION scores for each result
 | `--registry PATH` | Registry file to merge into (default: `models.toml` next to config) |
 | `--connections N` | Parallel aria2c connections (1–16, default `8`) |
 | `--no-bench` | Skip the post-pull speed test |
+| `--no-probe` | Skip the adaptive llama-server batch probe (`-b`/`-ub` selection) |
 | `--fit-dry-run` | Show what the fit planner would generate (context_size, ngl, extra_args) without downloading |
 
-`models pull` performs the complete workflow: fetches the repo tree, resolves `--quant` case-insensitively, streams the download with progress, validates the GGUF header, generates an alias, runs the fit planner to generate context_size/ngl/extra_args, and merges into `models.toml`. Use an exact label such as `Q4_K_M`, a family such as `Q4` (preference order: `Q4_K_M`, `Q4_K_S`, `Q4_0`, `Q4_1`), `K_M` as a predictable alias for `Q4_K_M`, or `auto` to select the largest standalone quant that fits total system RAM plus NVIDIA VRAM with 20% runtime headroom. The running server picks up the new entry on the next `POST /v1/models/refresh` or restart.
+`models pull` performs the complete workflow: fetches the repo tree, resolves `--quant` case-insensitively, streams the download with progress, validates the GGUF header, generates an alias, runs the fit planner to generate context_size/ngl/extra_args, probes the highest usable batch parameters against every endpoint shape for the model kind (unless `--no-probe`), and merges into `models.toml`. Use an exact label such as `Q4_K_M`, a family such as `Q4` (preference order: `Q4_K_M`, `Q4_K_S`, `Q4_0`, `Q4_1`), `K_M` as a predictable alias for `Q4_K_M`, or `auto` to select the largest standalone quant that fits total system RAM plus NVIDIA VRAM with 20% runtime headroom. The running server picks up the new entry on the next `POST /v1/models/refresh` or restart.
 
 Set `HF_TOKEN` in the environment for gated models:
 
@@ -669,9 +670,11 @@ gpu_fit = "auto"           # "auto" or "manual" — override fit planner for thi
 split_mode = "layer"       # per-model split mode override ("layer", "row", "none")
 kv_cache_type = "q8_0"     # per-model KV cache type override ("q8_0", "q4_0")
 
-# Embedding batch overrides
-batch_size = 2048          # logical batch size (-b); important for large embedding inputs
-ubatch_size = 2048         # physical micro-batch size (-ub); must be <= batch_size
+# Batch size flags. Embedding/reranker models default to 2048; all models are
+# probed at pull/register time and the verified value is written here.
+batch_size = 4096          # llama.cpp logical batch size (-b)
+ubatch_size = 4096         # llama.cpp physical micro-batch size (-ub); <= batch_size
+# max_num_batched_tokens = 4096  # vLLM --max-num-batched-tokens
 ```
 
 | Field | Description |
@@ -679,12 +682,26 @@ ubatch_size = 2048         # physical micro-batch size (-ub); must be <= batch_s
 | `[[models]].gpu_fit` | Override the fit planner's GPU strategy for this model: `"auto"` (use planner) or `"manual"` (skip planning). |
 | `[[models]].split_mode` | Per-model GPU split mode override: `"layer"`, `"row"`, or `"none"`. Overrides `fit.split_mode`. |
 | `[[models]].kv_cache_type` | Per-model KV cache type for llama.cpp: `"q8_0"`, `"q4_0"`, etc. Kept at every reduction level. |
-| `[[models]].batch_size` | Logical batch size (`-b`). Cap on the tokens `llama-server` accepts across one request. Default: 2048 for embedding and reranker models, llama.cpp built-in otherwise. |
-| `[[models]].ubatch_size` | Physical micro-batch size (`-ub`). Clamped to `<= batch_size`. Cap on the tokens in a *single* input. Default: 2048 for embedding and reranker models, llama.cpp built-in otherwise. |
+| `[[models]].batch_size` | Logical batch size (`-b`, llama.cpp). Cap on the tokens `llama-server` accepts across one request. Default: 2048 for embedding and reranker models, llama.cpp built-in otherwise. |
+| `[[models]].ubatch_size` | Physical micro-batch size (`-ub`, llama.cpp). Clamped to `<= batch_size`. Cap on the tokens in a *single* input. Default: 2048 for embedding and reranker models, llama.cpp built-in (512) otherwise. |
+| `[[models]].max_num_batched_tokens` | vLLM `--max-num-batched-tokens`: max tokens scheduled per iteration. Persisted by the adaptive probe for vLLM models. |
 
-`batch_size` and `ubatch_size` are primarily useful for embedding models. When set, they are passed as `-b` and `-ub` flags to `llama-server`. Either can be set on its own; the other falls back to its default.
+When set, `batch_size` and `ubatch_size` are passed as `-b` and `-ub` flags to `llama-server`; `max_num_batched_tokens` is passed to vLLM. Either llama flag can be set on its own; the other falls back to its default (or to the set value for non-pooling models so `-ub` never exceeds `-b`). Pinned/probed values are honored by the pooling fit planner instead of being overridden by its VRAM tiers.
 
-`ubatch_size` is a correctness knob, not a throughput knob. llama.cpp embeds a sequence in one micro-batch, so `-ub` is a hard ceiling on the token count of a single input — a 530-token chunk sent to a server started with `-ub 512` comes back as `input is too large to process. increase the physical batch size`, and older llama.cpp builds assert and exit instead of returning the error. For that reason both values have a **floor of 2048** for pooling models: the VRAM planner may raise them, never lower them, and relieves VRAM pressure through context, KV quantization, and `-ngl` instead. Requests that still exceed the live `-ub` are rejected by the router with `400` before they reach the backend.
+For **all GGUF models (llama.cpp) and all vLLM models**, `ggs models pull`, `ggs models pull vllm`, `ggs models register`, and `ggs models register-all` run an adaptive probe: a temporary backend is started on an increasing ladder of batch/payload sizes (`512 → 1024 → 2048 → 4096 → 8192 → 16384 → 32768`, bounded by the model's context/VRAM-derived serving plan), and each rung is exercised through every endpoint request shape for that model kind:
+
+- chat/coder/vision: OpenAI chat completions, OpenAI completions, Anthropic messages, OpenAI Responses
+- decision: llama.cpp `/v1/systemone`
+- embedding: `/v1/embeddings`
+- reranker: `/v1/rerank`
+
+The highest verified rung is persisted as `batch_size`/`ubatch_size` (llama.cpp) or `max_num_batched_tokens` (vLLM). This lifts decision, embedding, and chat models off tiny defaults on capable GPUs. Explicit pins are never overwritten; pass `--no-probe` to skip the probe.
+
+The server also listens to inference failures at runtime. When a request fails because the configured batch window is too small (for example "input is too large to process" / "physical batch size" errors, including the router's embedding preflight), it estimates the payload's token demand, raises the model's limit (doubling or rounding up to a power of two, capped by context), unloads the stale process, and persists the new value so the next request starts with the larger flags. The failed response carries `x-ggs-batch-adapted: <new-limit>` when adaptation happens.
+
+To run the adaptive probe for already-installed models, use `ggs models probe --all` (probes every registered GGUF/vLLM model) or `ggs models probe <name|#>` for a single model. Selected models are re-measured even if they already carry probed values; use `--registry PATH` / `--dir PATH` to target a non-default registry layout, then restart or refresh the running server.
+
+`ubatch_size` is a correctness knob for pooling models, not a throughput knob. llama.cpp embeds a sequence in one micro-batch, so `-ub` is a hard ceiling on the token count of a single input — a 530-token chunk sent to a server started with `-ub 512` comes back as `input is too large to process. increase the physical batch size`, and older llama.cpp builds assert and exit instead of returning the error. For that reason both values have a **floor of 2048** for pooling models: the VRAM planner may raise them, never lower them, and relieves VRAM pressure through context, KV quantization, and `-ngl` instead. Requests that still exceed the live `-ub` are rejected by the router with `400` before they reach the backend.
 
 ### Balanced embedding VRAM profiles
 

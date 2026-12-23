@@ -502,6 +502,8 @@ mod tests {
             mtp: false,
             context_auto: false,
             kv_bytes_per_token: kv,
+            batch_size: None,
+            ubatch_size: None,
         }
     }
 

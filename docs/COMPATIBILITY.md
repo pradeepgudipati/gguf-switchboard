@@ -16,7 +16,7 @@ gguf-switchboard forwards requests to the selected llama.cpp or vLLM process. Co
 | `POST /v1/models/refresh` | Supported | Hot-reload model registry from disk |
 | `POST /v1/chat/completions` | Supported | Streaming and non-streaming; tool calling forwarded when model supports it |
 | `POST /v1/completions` | Supported | Streaming and non-streaming |
-| `POST /v1/embeddings` | Supported | Depends on model/backend; batch_size/ubatch_size auto-configure `-b`/`-ub` |
+| `POST /v1/embeddings` | Supported | Depends on model/backend; adaptive probe and runtime listener size `batch_size`/`ubatch_size` / `max_num_batched_tokens` |
 | `POST /v1/rerank` | Supported | Requires a `reranker` model and a backend exposing the compatible rerank route |
 | `POST /v1/responses` | Supported | Function tools, `tool_choice`, streaming events; mapped to/from Chat Completions |
 | `POST /v1/systemone` | Supported | Requires a `decision` model; scores typed `choice`/`score`/`noul` questions against a `state` in one forward pass (non-streaming) |

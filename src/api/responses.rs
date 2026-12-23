@@ -32,7 +32,9 @@ impl Drop for ActiveGuard {
     }
 }
 
-fn to_chat_request(request: &ResponseRequest) -> Result<ChatCompletionRequest, RuntimeError> {
+pub(crate) fn to_chat_request(
+    request: &ResponseRequest,
+) -> Result<ChatCompletionRequest, RuntimeError> {
     let mut messages = Vec::new();
 
     if let Some(ref instructions) = request.instructions {

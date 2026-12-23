@@ -181,6 +181,9 @@ gguf-switchboard models pull lmstudio-community/Qwen3.5-9B-GGUF --quant Q4_K_M -
 
 # Skip the post-pull speed test
 gguf-switchboard models pull lmstudio-community/Qwen3.5-9B-GGUF --quant Q4_K_M --no-bench
+
+# Skip the adaptive llama-server batch probe (-b/-ub selection)
+gguf-switchboard models pull lmstudio-community/Qwen3.5-9B-GGUF --quant Q4_K_M --no-probe
 ```
 
 `models search` scores every discovered quant against your detected RAM/VRAM and prints SUPPORTED/FIT/MODE/CONTEXT/SPEED/BALANCED/PRECISION columns:
@@ -199,7 +202,7 @@ Try: ggs models pull bartowski/Qwen3.5-9B-GGUF --quant Q4_K_M   (fastest, ~127 t
 
 SUPPORTED is Yes when the repo is standalone-eligible with at least one fitting named quant. FIT is a continuous 0–100 memory-fit score, and MODE reports the placement of the fastest fitting quant (`GPU`, `GPU+CPU`, or `CPU`). SPEED/PRECISION show whichever quant maximizes each dimension for your machine; BALANCED picks the quant whose size sits closest to the midpoint of the fitting options (the speed/precision trade-off) - see [docs/QUANT_SCORING.md](../QUANT_SCORING.md) for the exact formulas, sources, and how to override RAM bandwidth (`--ram-bandwidth-gbps`) with a measured value.
 
-Public downloads automatically use `aria2c` when available, then verify the expected size, Hugging Face LFS checksum, and GGUF metadata before registration. If Hugging Face rejects parallel range requests, the native downloader resumes the partial file. Authenticated downloads using `HF_TOKEN`, or systems without `aria2c`, use the native downloader directly. A successful pull refreshes a running gguf-switchboard server automatically and (unless `--no-bench`) runs a short chat completion to print prompt and generation tok/s.
+Public downloads automatically use `aria2c` when available, then verify the expected size, Hugging Face LFS checksum, and GGUF metadata before registration. If Hugging Face rejects parallel range requests, the native downloader resumes the partial file. Authenticated downloads using `HF_TOKEN`, or systems without `aria2c`, use the native downloader directly. A successful pull refreshes a running gguf-switchboard server automatically, probes the model's usable batch parameters on an increasing payload ladder across all applicable endpoint shapes (unless `--no-probe`; this covers GGUF/llama.cpp and vLLM, including embedding/chat/decision/reranker models), and (unless `--no-bench`) runs a short chat completion to print prompt and generation tok/s. Runtime request failures caused by a too-small batch window are also handled by the live adaptive listener, which raises and persists the limit and reloads the model.
 
 Or download manually — any `.gguf` file in `/var/lib/gguf-switchboard/models` works:
 

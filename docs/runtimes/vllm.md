@@ -38,6 +38,7 @@ vllm_hf_repo = "Qwen/Qwen2.5-7B-Instruct"
 | `tensor_parallel_size` | Number of GPUs for tensor parallelism |
 | `gpu_memory_utilization` | GPU memory utilization (0.0-1.0) |
 | `max_model_len` | Maximum model context length |
+| `max_num_batched_tokens` | vLLM `--max-num-batched-tokens`; persisted by the adaptive pull/register probe |
 | `attention_backend` | Attention backend (FLASH_ATTN, etc.) |
 
 ## uv-managed environment

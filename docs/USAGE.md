@@ -147,6 +147,9 @@ ggs models pull lmstudio-community/Qwen3.5-9B-GGUF --quant Q4_K_M --connections 
 # Skip the post-pull speed test
 ggs models pull lmstudio-community/Qwen3.5-9B-GGUF --quant Q4_K_M --no-bench
 
+# Skip the adaptive llama-server batch probe (-b/-ub selection)
+ggs models pull lmstudio-community/Qwen3.5-9B-GGUF --quant Q4_K_M --no-probe
+
 # Dry-run: show what the fit planner would generate
 ggs models pull lmstudio-community/Qwen3.5-9B-GGUF --quant Q4_K_M --fit-dry-run
 
@@ -154,6 +157,12 @@ ggs models pull lmstudio-community/Qwen3.5-9B-GGUF --quant Q4_K_M --fit-dry-run
 ggs models search vllm "Qwen 7B Instruct"
 ggs models pull vllm Qwen/Qwen2.5-7B-Instruct \
   --registry /opt/gguf-switchboard/models.toml
+# Probe adaptive batch limits for every installed model (llama.cpp + vLLM)
+ggs models probe --all
+
+# Probe only one installed model (alias or number from `ggs models list`)
+ggs models probe qwen3.5-9b
+
 # Register unregistered files already on disk (all if no target), or everything
 # including SafeTensors directories; clean deletes unregistered duplicate copies
 ggs models register
@@ -172,9 +181,11 @@ ggs check-models /var/lib/gguf-switchboard/models
 ggs add hf_token hf_...
 ```
 
-`models pull` performs the complete workflow: fetches the repo tree, resolves `--quant` case-insensitively, streams the download with progress, validates the GGUF header, generates an alias, runs the fit planner to generate context_size/ngl/extra_args, and merges into `models.toml`. A successful pull refreshes a running gguf-switchboard server automatically.
+`models pull` performs the complete workflow: fetches the repo tree, resolves `--quant` case-insensitively, streams the download with progress, validates the GGUF header, generates an alias, runs the fit planner to generate context_size/ngl/extra_args, probes the highest usable `-b`/`-ub` batch size against every endpoint shape for the model kind (unless `--no-probe`), and merges into `models.toml`. A successful pull refreshes a running gguf-switchboard server automatically. `models register` and `models register-all` run the same adaptive batch probe for newly registered models.
 
-`models pull vllm` requires `config.json` and Safetensors weights. It downloads weights plus tokenizer/configuration files, detects AWQ/GPTQ/FP8-style quantization metadata when declared by the repository, writes the vLLM source and launch options into the registry, and refreshes a running server. It never enables `trust_remote_code` automatically.
+`models pull vllm` requires `config.json` and Safetensors weights. It downloads weights plus tokenizer/configuration files, detects AWQ/GPTQ/FP8-style quantization metadata when declared by the repository, probes the vLLM `--max-num-batched-tokens` ceiling across the model's endpoints (unless `--no-probe`), writes the vLLM source and launch options into the registry, and refreshes a running server. It never enables `trust_remote_code` automatically.
+
+At runtime, a live request observer watches inference failures: when a request is rejected because the configured batch window is too small (including the router's embedding preflight and llama.cpp/vLLM "too large" errors), it estimates the payload's token demand, raises the model's batch limit, unloads the stale process, and persists the new value so the next request starts with the larger flags. The failed response carries `x-ggs-batch-adapted: <new-limit>`.
 
 When an alias has both source types and no explicit backend pin, startup prefers vLLM if the Safetensors weights fit detected VRAM; otherwise it uses the GGUF source through llama.cpp.
 

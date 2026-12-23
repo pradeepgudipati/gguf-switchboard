@@ -1,3 +1,4 @@
+mod batch_probe;
 pub mod hf_download;
 mod hf_sync;
 pub mod models_cmd;
@@ -15,7 +16,8 @@ pub use models_cmd::{
     cmd_check_updates, cmd_files, cmd_pull, cmd_search, cmd_update, configured_vram,
 };
 pub use models_local::{
-    cmd_clean_local, cmd_delete_local, cmd_list_local, cmd_register_all_local, cmd_register_local,
+    cmd_clean_local, cmd_delete_local, cmd_list_local, cmd_probe_local, cmd_register_all_local,
+    cmd_register_local,
 };
 pub use models_registry::{ModelsRegistry, RescanResult, check_vllm_available};
 
@@ -232,6 +234,13 @@ pub struct ModelConfig {
     /// f16 KV-cache bytes per context token from the GGUF shape, when known.
     #[serde(default, skip_serializing)]
     pub kv_bytes_per_token: Option<u64>,
+    /// Explicit/probed llama.cpp `-b` (registry `batch_size`). Pooling planners
+    /// honor this pinned value instead of overriding it with VRAM tiers.
+    #[serde(default, skip_serializing)]
+    pub batch_size: Option<u32>,
+    /// Explicit/probed llama.cpp `-ub` (registry `ubatch_size`).
+    #[serde(default, skip_serializing)]
+    pub ubatch_size: Option<u32>,
 }
 
 /// The effective load profile that was used to successfully start a model.

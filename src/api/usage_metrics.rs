@@ -23,7 +23,7 @@ use crate::state::AppState;
 /// Inference endpoints whose HTTP outcome is recorded. Anything else
 /// (models, usage, conformance, health, swagger assets) is excluded so the
 /// error rate reflects inference traffic only.
-const TRACKED_PATHS: &[&str] = &[
+pub(crate) const TRACKED_PATHS: &[&str] = &[
     "/v1/chat/completions",
     "/v1/completions",
     "/v1/embeddings",

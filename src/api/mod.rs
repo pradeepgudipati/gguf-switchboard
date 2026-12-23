@@ -1,3 +1,4 @@
+pub mod adaptive_batch;
 pub mod anthropic;
 pub mod audio;
 pub mod chat;
@@ -302,6 +303,10 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .layer(middleware::from_fn_with_state(
             state.clone(),
             usage_metrics::record_outcome,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            adaptive_batch::adapt_on_failure,
         ))
         .layer(middleware::from_fn(no_cache_swagger_assets))
         .layer(cors)

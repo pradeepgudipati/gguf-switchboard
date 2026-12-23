@@ -18,7 +18,7 @@ use serde_json::json;
 use super::hf_download::format_bytes;
 use super::models_registry::{
     ModelsRegistry, discover_gguf_files, parse_models_dirs, resolve_model_path,
-    resolve_models_dirs_with_fallback,
+    resolve_models_dirs_with_fallback, validate_gguf_model,
 };
 
 /// One model on disk: a single `.gguf` file, or a safetensors model directory.
@@ -216,6 +216,8 @@ struct CommonArgs {
     /// Remaining positional args (e.g. the delete target).
     positional: Vec<String>,
     yes: bool,
+    no_probe: bool,
+    all: bool,
 }
 
 fn parse_common(args: &[String], allow_yes: bool) -> Result<CommonArgs, String> {
@@ -225,6 +227,8 @@ fn parse_common(args: &[String], allow_yes: bool) -> Result<CommonArgs, String> 
         json: false,
         positional: Vec::new(),
         yes: false,
+        no_probe: false,
+        all: false,
     };
     let mut i = 1; // args[0] is the subcommand ("list" / "delete")
     while i < args.len() {
@@ -245,6 +249,14 @@ fn parse_common(args: &[String], allow_yes: bool) -> Result<CommonArgs, String> 
             }
             "--json" => {
                 out.json = true;
+                i += 1;
+            }
+            "--no-probe" => {
+                out.no_probe = true;
+                i += 1;
+            }
+            "--all" => {
+                out.all = true;
                 i += 1;
             }
             "--yes" | "-y" if allow_yes => {
@@ -497,7 +509,215 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
+// ── ggs models probe ────────────────────────────────────────────────────────
+
+/// Run the adaptive llama.cpp/vLLM batch probe for installed models.
+///
+/// With `--all`, probes every registered model (both GGUF/llama.cpp and vLLM
+/// sources when an alias carries both). With one or more `name|#` targets,
+/// probes just those entries. Existing probed/pinned batch values are
+/// re-measured for the selected models.
+pub async fn cmd_probe_local(args: &[String]) -> Result<(), Box<dyn Error>> {
+    let parsed = parse_common(args, false)?;
+    if parsed.all && !parsed.positional.is_empty() {
+        return Err("models probe: pass either --all or model targets, not both".into());
+    }
+    if !parsed.all && parsed.positional.is_empty() {
+        return Err("models probe: specify --all or one or more model names/#".into());
+    }
+    let registry = resolve_registry(parsed.registry_path.as_deref());
+    let Some((path, mut registry)) = registry else {
+        return Err("models probe: no registry found (pass --registry PATH)".into());
+    };
+    let dirs = resolve_scan_dirs(&parsed.dir_overrides, Some(&registry))?;
+
+    let selected: Vec<usize> = if parsed.all {
+        (0..registry.models.len()).collect()
+    } else {
+        let entries = scan_local_models(&dirs, Some(&registry));
+        let mut indices = Vec::new();
+        for target in &parsed.positional {
+            // Prefer a direct alias match in the registry: one alias can carry
+            // both a GGUF and a vLLM source, which scan_local_models lists as
+            // two separate paths.
+            let idx = if let Some(idx) = registry
+                .models
+                .iter()
+                .position(|e| e.alias.eq_ignore_ascii_case(target))
+            {
+                Some(idx)
+            } else {
+                let entry = resolve_target(target, &entries).map_err(|m| -> Box<dyn Error> {
+                    m.replace("models delete", "models probe").into()
+                })?;
+                let alias = entry.alias.clone().ok_or_else(|| -> Box<dyn Error> {
+                    format!(
+                        "models probe: '{}' is not registered; run `ggs models register` / `register-all` first",
+                        entry.path.display()
+                    )
+                    .into()
+                })?;
+                registry.models.iter().position(|e| e.alias == alias)
+            };
+            let idx = idx.ok_or_else(|| -> Box<dyn Error> {
+                format!("models probe: no registry entry for target '{target}'").into()
+            })?;
+            if !indices.contains(&idx) {
+                indices.push(idx);
+            }
+        }
+        indices
+    };
+
+    if selected.is_empty() {
+        println!("Nothing to probe: registry has no models.");
+        return Ok(());
+    }
+
+    let mut probed = 0usize;
+    for idx in selected {
+        let alias = registry.models[idx].alias.clone();
+        let probe_cfg = registry.models[idx].clone();
+        let mut did_work = false;
+
+        if !probe_cfg.file.is_empty() {
+            match resolve_model_path(&dirs, &probe_cfg.file) {
+                Ok(model_path) => {
+                    let path_ref = Path::new(&model_path);
+                    match validate_gguf_model(path_ref) {
+                        Ok(meta) => {
+                            did_work = true;
+                            println!("Probing {alias} (llama.cpp GGUF)...");
+                            match super::batch_probe::probe_llama_entry(
+                                &probe_cfg,
+                                path_ref,
+                                &meta,
+                                &registry.defaults,
+                                true,
+                            )
+                            .await
+                            {
+                                Ok(Some(outcome)) => {
+                                    super::batch_probe::apply_outcome(
+                                        &mut registry.models[idx],
+                                        &outcome,
+                                    );
+                                }
+                                Ok(None) => {}
+                                Err(error) => {
+                                    eprintln!("⚠ Batch probe skipped for {alias}: {error}")
+                                }
+                            }
+                        }
+                        Err(reason) => {
+                            eprintln!("⚠ Batch probe skipped for {alias}: {reason}")
+                        }
+                    }
+                }
+                Err(error) => eprintln!("⚠ Batch probe skipped for {alias}: {error}"),
+            }
+        }
+
+        if probe_cfg.has_vllm_source() {
+            did_work = true;
+            println!("Probing {alias} (vLLM)...");
+            match super::batch_probe::probe_vllm_entry(
+                &registry.models[idx],
+                &registry.defaults,
+                true,
+            )
+            .await
+            {
+                Ok(Some(outcome)) => {
+                    super::batch_probe::apply_outcome(&mut registry.models[idx], &outcome);
+                }
+                Ok(None) => {}
+                Err(error) => eprintln!("⚠ vLLM batch probe skipped for {alias}: {error}"),
+            }
+        }
+
+        if !did_work {
+            eprintln!("⚠ Skipped {alias}: registry entry has no GGUF or vLLM source");
+            continue;
+        }
+        registry.write(&path)?;
+        probed += 1;
+    }
+
+    let _ = registry.write_json(&json_sibling(&path));
+    println!(
+        "Probed {probed} model(s). Run `ggs restart` or POST /v1/models/refresh to apply updated flags."
+    );
+    super::models_cmd::refresh_after_pull().await;
+    Ok(())
+}
+
 // ── ggs models register ──────────────────────────────────────────────────────
+
+/// Run the adaptive llama-server batch probe for each newly registered GGUF
+/// entry and persist the verified `-b`/`-ub` pair on the entry before the
+/// registry is written. Best-effort: failures print a warning and leave the
+/// entry on llama.cpp defaults.
+async fn probe_added_gguf_entries(
+    registry: &mut ModelsRegistry,
+    dirs: &[PathBuf],
+    added_aliases: &[String],
+    no_probe: bool,
+) {
+    if no_probe || added_aliases.is_empty() {
+        return;
+    }
+    let defaults = registry.defaults.clone();
+    for entry in registry.models.iter_mut() {
+        if !added_aliases.iter().any(|alias| alias == &entry.alias) || entry.file.is_empty() {
+            continue;
+        }
+        let model_path = match resolve_model_path(dirs, &entry.file) {
+            Ok(path) => path,
+            Err(error) => {
+                eprintln!("⚠ Batch probe skipped for {}: {error}", entry.alias);
+                continue;
+            }
+        };
+        let path = Path::new(&model_path);
+        let gguf_meta = match validate_gguf_model(path) {
+            Ok(meta) => meta,
+            Err(reason) => {
+                eprintln!("⚠ Batch probe skipped for {}: {reason}", entry.alias);
+                continue;
+            }
+        };
+        match super::batch_probe::probe_llama_entry(entry, path, &gguf_meta, &defaults, false).await
+        {
+            Ok(Some(outcome)) => super::batch_probe::apply_outcome(entry, &outcome),
+            Ok(None) => {}
+            Err(error) => eprintln!("⚠ Batch probe skipped for {}: {error}", entry.alias),
+        }
+    }
+}
+
+/// Same adaptive probe for newly registered vLLM safetensors entries.
+async fn probe_added_vllm_entries(
+    registry: &mut ModelsRegistry,
+    added_aliases: &[String],
+    no_probe: bool,
+) {
+    if no_probe || added_aliases.is_empty() {
+        return;
+    }
+    let defaults = registry.defaults.clone();
+    for entry in registry.models.iter_mut() {
+        if !added_aliases.iter().any(|alias| alias == &entry.alias) {
+            continue;
+        }
+        let probe_cfg = entry.clone();
+        match super::batch_probe::probe_vllm_entry(&probe_cfg, &defaults, false).await {
+            Ok(Some(outcome)) => super::batch_probe::apply_outcome(entry, &outcome),
+            Ok(None) => {}
+            Err(error) => eprintln!("⚠ vLLM batch probe skipped for {}: {error}", entry.alias),
+        }
+    }
+}
 
 /// Register GGUF files found on disk but missing from the registry. With no
 /// targets every unregistered GGUF is added; otherwise only the given `#`/name
@@ -565,6 +785,7 @@ pub async fn cmd_register_local(args: &[String]) -> Result<(), Box<dyn Error>> {
         println!("Nothing to register.");
         return Ok(());
     }
+    probe_added_gguf_entries(&mut merged, &dirs, &added, parsed.no_probe).await;
     merged.write(&path)?;
     let _ = merged.write_json(&json_sibling(&path));
     println!("Registered {} model(s) in {path}:", added.len());
@@ -714,6 +935,8 @@ pub async fn cmd_register_all_local(args: &[String]) -> Result<(), Box<dyn Error
         println!("Nothing to register.");
         return Ok(());
     }
+    probe_added_gguf_entries(&mut merged, &dirs, &added_gguf, parsed.no_probe).await;
+    probe_added_vllm_entries(&mut merged, &added_vllm, parsed.no_probe).await;
     merged.models.sort_by(|a, b| a.alias.cmp(&b.alias));
     merged.write(&path)?;
     let _ = merged.write_json(&json_sibling(&path));

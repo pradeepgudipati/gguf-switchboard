@@ -49,7 +49,7 @@ flowchart TB
 
 1. **One API across model formats and runtimes:** GGUF through llama.cpp and Hugging Face SafeTensors through vLLM, exposed through the same OpenAI-compatible endpoint.
 2. **Request-driven model switching:** The requested model controls backend selection, with in-flight draining, failed-switch rollback, and optional idle priority warm-up (`priority_autoload = false` by default).
-3. **VRAM-aware operation:** On-by-default hardware-aware fit planning, bounded OOM fallback, automatic GPU-layer selection, memory-pressure eviction, and MTP self-speculation when a GGUF has a drafting head help a model fleet share one machine.
+3. **VRAM-aware operation & self-tuning batching:** On-by-default hardware-aware fit planning, bounded OOM fallback, automatic GPU-layer selection, memory-pressure eviction, MTP self-speculation, and an adaptive batch/payload probe across every model kind/endpoint for both llama.cpp and vLLM. If a client request still hits a too-small batch window at runtime, a live listener raises the limit, persists it, and reloads the model with the larger flags.
 4. **Hardware-aware Hugging Face search:** `ggs models search` scores available quantizations against detected hardware for fit, speed, balance, and precision.
 5. **Broad client compatibility:** Chat Completions, Completions, Embeddings, Responses, Rerank, Audio, SystemOne decision models, and Anthropic Messages support coding tools, agents, and OpenAI-compatible SDKs, with a built-in conformance console for tool-calling diagnostics.
 
