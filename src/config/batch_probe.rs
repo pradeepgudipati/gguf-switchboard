@@ -606,8 +606,9 @@ async fn wait_until_healthy(
     }
 }
 
-/// Increasing-payload sweep on the primary endpoint, then every secondary
-/// endpoint at the final payload for this candidate.
+/// Exercise one rung: send a payload sized to `candidate` on the primary
+/// endpoint, then the same payload on every secondary endpoint. Smaller rungs
+/// were already verified by earlier ladder iterations and must not be replayed.
 async fn exercise_endpoints(
     client: &reqwest::Client,
     base_url: &str,
@@ -617,28 +618,17 @@ async fn exercise_endpoints(
     candidate: u32,
 ) -> Result<(), String> {
     let primary = kind.primary_endpoint();
-    let steps = probe_candidates(candidate);
-    let mut final_text = String::new();
-    for step in steps {
-        let target = payload_target(step);
-        let text = build_payload_text(client, base_url, backend, target).await;
-        let call = build_probe_call(primary, model_name, &text)?;
-        send_probe_call(client, base_url, &call)
-            .await
-            .map_err(|e| format!("{} at ~{target} tokens: {e}", call.label))?;
-        if step == candidate {
-            final_text = text;
-        }
-    }
-    if final_text.is_empty() {
-        let target = payload_target(candidate);
-        final_text = build_payload_text(client, base_url, backend, target).await;
-    }
+    let target = payload_target(candidate);
+    let text = build_payload_text(client, base_url, backend, target).await;
+    let call = build_probe_call(primary, model_name, &text)?;
+    send_probe_call(client, base_url, &call)
+        .await
+        .map_err(|e| format!("{} at ~{target} tokens: {e}", call.label))?;
     for endpoint in kind.endpoints() {
         if *endpoint == primary {
             continue;
         }
-        let call = build_probe_call(*endpoint, model_name, &final_text)?;
+        let call = build_probe_call(*endpoint, model_name, &text)?;
         send_probe_call(client, base_url, &call)
             .await
             .map_err(|e| format!("{}: {e}", call.label))?;
@@ -854,6 +844,8 @@ fn pick_free_port() -> Result<u16, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::extract::Json as AxumJson;
+    use std::sync::Arc;
 
     #[test]
     fn candidate_ladder_is_ascending_and_bounded() {
@@ -991,6 +983,78 @@ mod tests {
         );
         assert_eq!(vllm.max_num_batched_tokens, Some(8192));
         assert_eq!(vllm.batch_size, None);
+    }
+
+    type SeenPayloads = Arc<std::sync::Mutex<Vec<usize>>>;
+
+    async fn mock_tokenize(AxumJson(body): AxumJson<Value>) -> AxumJson<Value> {
+        let text = body
+            .get("content")
+            .or_else(|| body.get("prompt"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let count = text.split_whitespace().count();
+        AxumJson(json!({
+            "tokens": (0..count as u32).collect::<Vec<u32>>(),
+            "count": count
+        }))
+    }
+
+    fn count_probe_payload_tokens(value: &Value) -> usize {
+        match value {
+            Value::String(text) => text.split_whitespace().filter(|w| *w == "probe").count(),
+            Value::Array(items) => items.iter().map(count_probe_payload_tokens).sum(),
+            Value::Object(map) => map.values().map(count_probe_payload_tokens).sum(),
+            _ => 0,
+        }
+    }
+
+    async fn mock_record_payload(
+        axum::extract::State(seen): axum::extract::State<SeenPayloads>,
+        AxumJson(body): AxumJson<Value>,
+    ) -> AxumJson<Value> {
+        seen.lock().unwrap().push(count_probe_payload_tokens(&body));
+        AxumJson(json!({"id": "probe", "choices": [], "usage": {}}))
+    }
+
+    #[tokio::test]
+    async fn each_rung_exercises_only_its_own_payload_size() {
+        use axum::Router;
+        use axum::routing::post;
+
+        let seen: SeenPayloads = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let router = Router::new()
+            .route("/tokenize", post(mock_tokenize))
+            .route("/v1/chat/completions", post(mock_record_payload))
+            .route("/v1/completions", post(mock_record_payload))
+            .with_state(seen.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        let client = probe_client().unwrap();
+
+        exercise_endpoints(
+            &client,
+            &base_url,
+            ProbeBackend::LlamaCpp,
+            ProbeModelKind::Chat,
+            "candidate-model",
+            2048,
+        )
+        .await
+        .unwrap();
+        server.abort();
+
+        let seen = seen.lock().unwrap().clone();
+        let expected = payload_target(2048) as usize;
+        assert_eq!(
+            seen,
+            vec![expected; 4],
+            "each endpoint must receive only the candidate-sized payload once"
+        );
     }
 
     #[tokio::test]
