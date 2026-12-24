@@ -700,6 +700,42 @@
     container.appendChild(buildHistoryTable(rows, true));
   }
 
+  // Render a saved conformance run detail with the same UI used for live
+  // results, falling back to raw JSON only for unknown shapes.
+  function renderHistoryDetail(container, kind, detail) {
+    container.innerHTML = '';
+    if (!detail || typeof detail !== 'object') {
+      container.appendChild(jsonPre(detail));
+      return;
+    }
+
+    if (kind === 'battery' && Array.isArray(detail.cases)) {
+      renderBatteryResult(container, detail);
+    } else if (kind === 'inspect' && Array.isArray(detail.classifications)) {
+      renderInspectResult(container, detail);
+    } else if (
+      kind === 'resolve_template' &&
+      ('resolved' in detail || 'prompt' in detail || 'template_source' in detail)
+    ) {
+      renderTemplateResult(container, detail);
+    } else if (kind === 'compare' && detail.result_a && detail.result_b) {
+      var wrap = document.createElement('div');
+      wrap.className = 'compare-grid';
+      renderCompareResult(wrap, detail);
+      container.appendChild(wrap);
+    } else if (detail.error) {
+      var banner = document.createElement('div');
+      banner.className = 'banner banner-error';
+      banner.textContent = detail.error;
+      container.appendChild(banner);
+    } else {
+      container.appendChild(jsonPre(detail));
+      return;
+    }
+
+    container.appendChild(rawToggle('Raw JSON', detail));
+  }
+
   // Shared table builder for the History tab and the per-tab "Recent runs"
   // panels. `showKind` hides the Kind column when every row is the same kind.
   function buildHistoryTable(rows, showKind) {
@@ -757,8 +793,7 @@
               var res = await fetch('/v1/conformance/history/' + row.id);
               if (!res.ok) throw new Error('HTTP ' + res.status);
               var full = await res.json();
-              detailCell.textContent = '';
-              detailCell.appendChild(jsonPre(full.detail));
+              renderHistoryDetail(detailCell, row.kind, full.detail);
               detailCell.dataset.loaded = '1';
             } catch (e) {
               detailCell.textContent = 'Failed to load detail: ' + e.message;
