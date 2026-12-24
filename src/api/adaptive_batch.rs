@@ -89,10 +89,8 @@ fn estimate_required_tokens(body: &Value) -> u32 {
 
 fn collect_text_bytes(value: &Value, out: &mut usize) {
     match value {
-        Value::String(text) => {
-            if !text.starts_with("data:") {
-                *out = out.saturating_add(text.len());
-            }
+        Value::String(text) if !text.starts_with("data:") => {
+            *out = out.saturating_add(text.len());
         }
         Value::Array(items) => {
             for item in items {
