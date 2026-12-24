@@ -14,12 +14,22 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FakeChatMode {
+    ToolCall,
+    Text,
+    ReasoningText,
+    ReasoningToolCall,
+    ParallelTools,
+}
+
 pub struct FakeLlamaServer {
     pub health_url: String,
     pub backend_url: String,
     pub healthy: Arc<AtomicBool>,
     pub fail_systemone: Arc<AtomicBool>,
     pub requests: Arc<Mutex<Vec<serde_json::Value>>>,
+    chat_mode: Arc<Mutex<FakeChatMode>>,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -32,6 +42,8 @@ impl FakeLlamaServer {
         let systemone_failing = Arc::clone(&fail_systemone);
         let requests = Arc::new(Mutex::new(Vec::new()));
         let captured_requests = Arc::clone(&requests);
+        let chat_mode = Arc::new(Mutex::new(FakeChatMode::ToolCall));
+        let chat_mode_for_route = Arc::clone(&chat_mode);
         let captured_systemone_requests = Arc::clone(&requests);
         let app = Router::new()
             .route(
@@ -51,63 +63,107 @@ impl FakeLlamaServer {
                 "/v1/chat/completions",
                 post(move |Json(body): Json<serde_json::Value>| {
                     let captured_requests = Arc::clone(&captured_requests);
+                    let chat_mode = Arc::clone(&chat_mode_for_route);
                     async move {
                         let stream = body["stream"].as_bool() == Some(true);
+                        let has_tools = body["tools"].as_array().is_some_and(|t| !t.is_empty());
+                        let has_tool_history = body["messages"]
+                            .as_array()
+                            .is_some_and(|msgs| msgs.iter().any(|m| m["role"] == "tool"));
+                        let thinking = body["chat_template_kwargs"]["enable_thinking"] == true;
+                        let last_text = body["messages"]
+                            .as_array()
+                            .and_then(|msgs| msgs.last())
+                            .and_then(|m| m["content"].as_str())
+                            .unwrap_or("");
+                        let parallel_hint = last_text.contains("Paris") && last_text.contains("Tokyo");
+                        let configured = *chat_mode.lock().unwrap();
+                        let mode = match configured {
+                            FakeChatMode::ToolCall if has_tool_history => FakeChatMode::Text,
+                            FakeChatMode::ToolCall if thinking && has_tools => FakeChatMode::ReasoningToolCall,
+                            FakeChatMode::ToolCall if thinking => FakeChatMode::ReasoningText,
+                            FakeChatMode::ToolCall if has_tools && parallel_hint => FakeChatMode::ParallelTools,
+                            FakeChatMode::ToolCall if has_tools => FakeChatMode::ToolCall,
+                            FakeChatMode::ToolCall => FakeChatMode::Text,
+                            other => other,
+                        };
                         captured_requests.lock().unwrap().push(body);
+                        let tool_call = |id: &str, name: &str, args: &str| {
+                            json!({
+                                "id": id,
+                                "type": "function",
+                                "function": {"name": name, "arguments": args}
+                            })
+                        };
                         if stream {
-                            let chunks = [
-                                json!({
-                                    "id": "chatcmpl_tool",
+                            let chunk = |delta: serde_json::Value, finish: Option<&str>, usage: Option<serde_json::Value>| {
+                                let mut c = json!({
+                                    "id": if mode == FakeChatMode::Text { "chatcmpl_text" } else { "chatcmpl_tool" },
                                     "object": "chat.completion.chunk",
                                     "created": 1_700_000_000,
                                     "model": "model-a",
                                     "choices": [{
                                         "index": 0,
-                                        "delta": {
-                                            "role": "assistant",
-                                            "tool_calls": [{
-                                                "index": 0,
-                                                "id": "call_weather",
-                                                "type": "function",
-                                                "function": {
-                                                    "name": "get_weather",
-                                                    "arguments": "{\"loc"
-                                                }
-                                            }]
-                                        },
-                                        "finish_reason": null
+                                        "delta": delta,
+                                        "finish_reason": finish
                                     }]
-                                }),
-                                json!({
-                                    "id": "chatcmpl_tool",
-                                    "object": "chat.completion.chunk",
-                                    "created": 1_700_000_000,
-                                    "model": "model-a",
-                                    "choices": [{
-                                        "index": 0,
-                                        "delta": {
-                                            "tool_calls": [{
-                                                "index": 0,
-                                                "id": "",
-                                                "type": "",
-                                                "function": {
-                                                    "name": "",
-                                                    "arguments": "ation\":\"Pune\"}"
-                                                }
-                                            }]
-                                        },
-                                        "finish_reason": "tool_calls"
-                                    }],
-                                    "usage": {
-                                        "prompt_tokens": 10,
-                                        "completion_tokens": 5,
-                                        "total_tokens": 15
-                                    }
-                                }),
-                            ];
+                                });
+                                if let Some(u) = usage {
+                                    c["usage"] = u;
+                                }
+                                c
+                            };
+                            let u = json!({"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15});
+                            let chunks: Vec<serde_json::Value> = match mode {
+                                FakeChatMode::ToolCall => vec![
+                                    chunk(json!({"role": "assistant", "tool_calls": [{
+                                        "index": 0, "id": "call_weather", "type": "function",
+                                        "function": {"name": "get_weather", "arguments": "{\"loc"}
+                                    }]}), None, None),
+                                    chunk(json!({"tool_calls": [{
+                                        "index": 0, "id": "", "type": "",
+                                        "function": {"name": "", "arguments": "ation\":\"Pune\"}"}
+                                    }]}), Some("tool_calls"), Some(u)),
+                                ],
+                                FakeChatMode::Text => vec![
+                                    chunk(json!({"role": "assistant", "content": "Hello "}), None, None),
+                                    chunk(json!({"content": "from fake model."}), Some("stop"), Some(u)),
+                                ],
+                                FakeChatMode::ReasoningText => vec![
+                                    chunk(json!({"role": "assistant", "reasoning_content": "Let me "}), None, None),
+                                    chunk(json!({"reasoning_content": "think."}), None, None),
+                                    chunk(json!({"content": "The answer is 42."}), Some("stop"), Some(u)),
+                                ],
+                                FakeChatMode::ReasoningToolCall => vec![
+                                    chunk(json!({"role": "assistant", "reasoning_content": "Need "}), None, None),
+                                    chunk(json!({"reasoning_content": "weather."}), None, None),
+                                    chunk(json!({"tool_calls": [{
+                                        "index": 0, "id": "call_weather", "type": "function",
+                                        "function": {"name": "get_weather", "arguments": "{\"location\":"}
+                                    }]}), None, None),
+                                    chunk(json!({"tool_calls": [{
+                                        "index": 0, "id": "", "type": "",
+                                        "function": {"name": "", "arguments": "\"Pune\"}"}
+                                    }]}), Some("tool_calls"), Some(u)),
+                                ],
+                                FakeChatMode::ParallelTools => vec![
+                                    chunk(json!({"role": "assistant", "tool_calls": [{
+                                        "index": 0, "id": "call_paris", "type": "function",
+                                        "function": {"name": "get_weather", "arguments": "{\"location\":\"Par"}
+                                    }]}), None, None),
+                                    chunk(json!({"tool_calls": [{
+                                        "index": 1, "id": "call_tokyo", "type": "function",
+                                        "function": {"name": "get_weather", "arguments": "{\"location\":\"Tokyo\"}"}
+                                    }]}), None, None),
+                                    chunk(json!({"tool_calls": [{
+                                        "index": 0, "id": "", "type": "",
+                                        "function": {"name": "", "arguments": "is\"}"}
+                                    }]}), Some("tool_calls"), Some(u)),
+                                ],
+                            };
                             let mut payload = chunks
                                 .iter()
-                                .map(|chunk| format!("data: {chunk}\n\n"))
+                                .map(|c| format!("data: {c}\n\n"))
                                 .collect::<String>();
                             payload.push_str("data: [DONE]\n\n");
                             return Response::builder()
@@ -116,32 +172,48 @@ impl FakeLlamaServer {
                                 .body(Body::from(payload))
                                 .unwrap();
                         }
+                        let u = json!({"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15});
+                        let (message, finish, id) = match mode {
+                            FakeChatMode::ToolCall => (json!({
+                                "role": "assistant",
+                                "content": null,
+                                "tool_calls": [tool_call("call_weather", "get_weather", "{\"location\":\"Pune\"}")]
+                            }), "tool_calls", "chatcmpl_tool"),
+                            FakeChatMode::Text => (json!({
+                                "role": "assistant",
+                                "content": "Hello from fake model."
+                            }), "stop", "chatcmpl_text"),
+                            FakeChatMode::ReasoningText => (json!({
+                                "role": "assistant",
+                                "content": "The answer is 42.",
+                                "reasoning_content": "Let me think."
+                            }), "stop", "chatcmpl_text"),
+                            FakeChatMode::ReasoningToolCall => (json!({
+                                "role": "assistant",
+                                "content": null,
+                                "reasoning_content": "Need weather.",
+                                "tool_calls": [tool_call("call_weather", "get_weather", "{\"location\":\"Pune\"}")]
+                            }), "tool_calls", "chatcmpl_tool"),
+                            FakeChatMode::ParallelTools => (json!({
+                                "role": "assistant",
+                                "content": null,
+                                "tool_calls": [
+                                    tool_call("call_paris", "get_weather", "{\"location\":\"Paris\"}"),
+                                    tool_call("call_tokyo", "get_weather", "{\"location\":\"Tokyo\"}")
+                                ]
+                            }), "tool_calls", "chatcmpl_tool"),
+                        };
                         Json(json!({
-                            "id": "chatcmpl_tool",
+                            "id": id,
                             "object": "chat.completion",
                             "created": 1_700_000_000,
                             "model": "model-a",
                             "choices": [{
                                 "index": 0,
-                                "message": {
-                                    "role": "assistant",
-                                    "content": null,
-                                    "tool_calls": [{
-                                        "id": "call_weather",
-                                        "type": "function",
-                                        "function": {
-                                            "name": "get_weather",
-                                            "arguments": "{\"location\":\"Pune\"}"
-                                        }
-                                    }]
-                                },
-                                "finish_reason": "tool_calls"
+                                "message": message,
+                                "finish_reason": finish
                             }],
-                            "usage": {
-                                "prompt_tokens": 10,
-                                "completion_tokens": 5,
-                                "total_tokens": 15
-                            }
+                            "usage": u
                         }))
                         .into_response()
                     }
@@ -278,6 +350,7 @@ impl FakeLlamaServer {
             healthy,
             fail_systemone,
             requests,
+            chat_mode,
             shutdown: Some(shutdown),
             task,
         }
@@ -289,6 +362,10 @@ impl FakeLlamaServer {
 
     pub fn set_systemone_failing(&self, failing: bool) {
         self.fail_systemone.store(failing, Ordering::SeqCst);
+    }
+
+    pub fn set_chat_mode(&self, mode: FakeChatMode) {
+        *self.chat_mode.lock().unwrap() = mode;
     }
 }
 

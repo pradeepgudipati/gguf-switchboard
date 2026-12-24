@@ -61,6 +61,7 @@ pub fn probe_request(model: &str) -> ChatCompletionRequest {
             },
         }]),
         tool_choice: Some(Value::String("required".to_string())),
+        parallel_tool_calls: None,
         seed: None,
         response_format: None,
         grammar: None,

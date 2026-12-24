@@ -10,5 +10,8 @@
 pub mod battery;
 pub mod classify;
 pub mod history;
+pub mod inprocess;
+pub mod messages;
+pub mod parity;
 
 pub use history::{ConformanceHistory, ConformanceRunDetail, ConformanceRunSummary};

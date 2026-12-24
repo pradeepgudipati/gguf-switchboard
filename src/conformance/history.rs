@@ -1,7 +1,7 @@
 //! Persistent history of conformance-console runs.
 //!
-//! The console's four surfaces (`inspect`, `resolve-template`, `battery`,
-//! `compare`) all recompute on every call and otherwise vanish. This module
+//! The console's surfaces (`inspect`, `resolve-template`, `battery`,
+//! `messages`, `parity`, `compare`) all recompute on every call and otherwise vanish. This module
 //! backs a small self-contained SQLite database (`conformance.db`, sibling of
 //! the token-usage DB) so the UI can show previous runs and diffs over time.
 //!
@@ -26,7 +26,7 @@ use crate::errors::RuntimeError;
 pub struct ConformanceRunSummary {
     pub id: i64,
     pub run_at: String,
-    /// `battery` | `compare` | `inspect` | `resolve_template`
+    /// `battery` | `messages` | `parity` | `compare` | `inspect` | `resolve_template`
     pub kind: String,
     pub model: Option<String>,
     /// Second model for `compare` runs.

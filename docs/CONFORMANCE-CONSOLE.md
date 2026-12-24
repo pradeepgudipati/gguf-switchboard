@@ -16,12 +16,12 @@ Every run is automatically saved to `conformance.db` (SQLite) so you can compare
 
 ## Custom endpoint target
 
-Every tab (except History) has a **Target** widget that lets you switch between:
+Most tabs have a **Target** widget that lets you switch between:
 
 - **GGUF Switchboard (local):** Uses the switchboard-managed model via the scheduler.
 - **Custom OpenAI-compatible endpoint:** Send requests to any external OpenAI-compatible API (OpenAI, another proxy, a different local server). Configure with a base URL, model name, and optional API key.
 
-API keys are held **in browser memory only** — never written to localStorage or the history database. Base URL and model name are persisted in localStorage per tab.
+API keys are held **in browser memory only** — never written to localStorage or the history database. Base URL and model name are persisted in localStorage per tab. The **Messages battery** and **OpenAI ↔ Anthropic parity** suites are managed-model only: the Target widget is hidden for them and the endpoints reject external `X-Conformance-*` target headers with `400`.
 
 ## Tabs
 
@@ -62,9 +62,19 @@ The request is forced to non-streaming so the full response can be inspected. A 
 
 ### Battery
 
-**What it's for:** Quickly check whether a model handles the four most common tool-calling patterns correctly. Instead of manually crafting requests and reading raw JSON, run the battery and get a clear pass/fail table. Use this when evaluating a new model, comparing llama.cpp builds, or verifying that a chat template change didn't break tool calling.
+**What it's for:** Quickly check whether a model handles tool calling and the Anthropic Messages API correctly. Instead of manually crafting requests and reading raw JSON, pick a **Suite** and get a clear pass/fail table. Use this when evaluating a new model, comparing llama.cpp builds, or verifying that a chat template change didn't break tool calling.
 
-**How it works:** Four fixed scenarios run sequentially against one model. Each tests a different aspect of tool-calling behavior:
+The Suite selector has three options:
+
+| Suite | Endpoint | Kind recorded | Purpose |
+|-------|----------|---------------|---------|
+| **Tool-calling battery** | `POST /v1/conformance/battery/{model_id}` | `battery` | The original 4 OpenAI tool-calling cases below |
+| **Messages battery** | `POST /v1/conformance/messages/{model_id}` | `messages` | 7 cases exercising the real `/v1/messages` handler: tool_use, parallel tool_uses, tool_use/tool_result history, thinking blocks, streamed text/tool/thinking deltas |
+| **OpenAI ↔ Anthropic parity** | `POST /v1/conformance/parity/{model_id}` | `parity` | 5 cases sending equivalent requests through `/v1/chat/completions` and `/v1/messages` for the same managed model and comparing normalized outcomes |
+
+The two new suites run the real HTTP handlers in-process (no port/network) and accept **managed models only**. Message and parity runs update normal request metrics and token usage like ordinary traffic. Case-level failures (non-200, malformed SSE, missing thinking, mismatched normalized outcomes) appear as failed verdicts with reasons; the endpoint still returns `200`.
+
+**Tool-calling battery (original):** Four fixed scenarios run sequentially against one model. Each tests a different aspect of tool-calling behavior:
 
 #### Case 1: Single tool call
 
@@ -108,7 +118,21 @@ The request is forced to non-streaming so the full response can be inspected. A 
 
 **Overall:** All 4 cases must pass for the battery to report success.
 
-**Endpoint:** `POST /v1/conformance/battery/{model_id}`
+---
+
+#### Messages battery cases
+
+1. `tool_use` — non-stream tool request; expects a `tool_use` block with matching tool name, parsed JSON-object input, and `stop_reason: "tool_use"`.
+2. `parallel_tool_uses` — two distinct tool calls; expects ≥2 distinct `tool_use` inputs.
+3. `tool_use_history` — assistant `tool_use` + user `tool_result` history; expects a non-empty final text response.
+4. `thinking_block` — `thinking: {type: "enabled"}`; expects a non-empty `thinking` block before text/tool_use (fails clearly when the backend emits no reasoning).
+5. `stream_text_deltas` — SSE ordering check for `message_start`, text block start/deltas/stop, `message_delta` with `end_turn`, `message_stop`.
+6. `stream_tool_use` — SSE check for a `tool_use` block whose `input_json_delta` fragments concatenate to a valid JSON object, ending with `stop_reason: "tool_use"`.
+7. `stream_thinking_deltas` — SSE check for a thinking block with non-empty `thinking_delta` events and proper stop/finish events.
+
+#### OpenAI ↔ Anthropic parity cases
+
+Both requests use temperature 0 and are compared as normalized semantics: tool-call names plus parsed canonical JSON arguments (ids dropped), mapped `stop_reason`, whitespace-normalized text / reconstructed stream content, and thinking **presence/non-empty** (thinking text is not compared). Cases: `tool_use`, `thinking`, `stream_text`, `stream_tool_use`, `stream_thinking`. Mismatches list the differing fields and show both normalized outcomes.
 
 ---
 
@@ -133,10 +157,10 @@ Two modes:
 
 **What it's for:** Review past conformance runs over time. Use this to track whether a model's tool-calling behavior has changed across llama.cpp versions, to audit which models have been tested, or to find a specific run you want to revisit.
 
-**How it works:** Every Inspect, Resolved Template, Battery, and Compare run is automatically saved to `conformance.db` (a local SQLite database, sibling of the token-usage `usage.db`). The History tab shows all recorded runs with:
+**How it works:** Every Inspect, Resolved Template, Battery (including Messages and parity suites), and Compare run is automatically saved to `conformance.db` (a local SQLite database, sibling of the token-usage `usage.db`). The History tab shows all recorded runs with:
 
 - Timestamp of the run
-- Kind (inspect / battery / compare / resolve_template)
+- Kind (inspect / battery / messages / parity / compare / resolve_template)
 - Model(s) involved
 - Summary text
 - Pass/fail badge

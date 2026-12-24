@@ -376,6 +376,133 @@ pub async fn run_battery(
     Ok(Json(report))
 }
 
+/// The Messages and parity suites call the real HTTP handlers in-process over
+/// the managed model; external `X-Conformance-*` targets are not supported.
+fn reject_external_target(
+    headers: &HeaderMap,
+    endpoint: &str,
+    suite: &str,
+) -> Result<(), RuntimeError> {
+    for suffix in ["", "-a", "-b"] {
+        let target = target_from_headers(headers, suffix);
+        if target.base_url.is_some() || target.api_key.is_some() || target.model.is_some() {
+            return Err(RuntimeError::InvalidRequest(format!(
+                "{suite} at {endpoint} supports managed models only; \
+                 external X-Conformance-* targets are not supported"
+            )));
+        }
+    }
+    Ok(())
+}
+
+async fn resolve_managed_model_guard(
+    state: &Arc<AppState>,
+    model_id: &str,
+    endpoint: &str,
+) -> Result<RequestGuard, RuntimeError> {
+    let request_guard = state.scheduler.track_request(model_id);
+    let cfg = state
+        .scheduler
+        .model_config(model_id)
+        .ok_or_else(|| RuntimeError::ModelNotFound(model_id.to_string()))?;
+    require_kind(model_id, &cfg, CHAT_KINDS, endpoint)?;
+    state.scheduler.ensure_loaded(model_id).await?;
+    Ok(request_guard)
+}
+
+/// Run Messages-specific conformance cases (tool calls, thinking blocks,
+/// streaming deltas) against the real `/v1/messages` handler for one managed
+/// model.
+#[utoipa::path(
+    post,
+    path = "/v1/conformance/messages/{model_id}",
+    tag = "conformance",
+    params(("model_id" = String, Path, description = "Managed model id to run the Messages battery against")),
+    responses(
+        (status = 200, description = "Pass/fail report for all Messages battery cases", body = crate::conformance::messages::MessagesReport),
+        (status = 400, description = "Invalid request"),
+        (status = 404, description = "Model not found"),
+    )
+)]
+#[instrument(skip(state, headers), fields(model = %model_id))]
+pub async fn run_messages_battery(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(model_id): Path<String>,
+) -> Result<Json<crate::conformance::messages::MessagesReport>, RuntimeError> {
+    let endpoint = "/v1/conformance/messages";
+    if let Err(e) = reject_external_target(&headers, endpoint, "Messages battery") {
+        record_error(&state, "messages", Some(&model_id), None, &e);
+        return Err(e);
+    }
+    let _request_guard = match resolve_managed_model_guard(&state, &model_id, endpoint).await {
+        Ok(guard) => guard,
+        Err(e) => {
+            record_error(&state, "messages", Some(&model_id), None, &e);
+            return Err(e);
+        }
+    };
+    let report = crate::conformance::messages::run_messages_battery(&state, &model_id).await;
+    let passed = report.cases.iter().filter(|c| c.pass).count();
+    record_run(
+        &state,
+        "messages",
+        Some(&model_id),
+        None,
+        &format!("{passed}/{} pass", report.cases.len()),
+        Some(report.overall_pass),
+        &report,
+    );
+    Ok(Json(report))
+}
+
+/// Compare equivalent requests sent through the real `/v1/chat/completions`
+/// and `/v1/messages` handlers for one managed model, using normalized
+/// semantic outcomes (ids, timestamps, and whitespace are ignored; thinking
+/// text is compared only by presence).
+#[utoipa::path(
+    post,
+    path = "/v1/conformance/parity/{model_id}",
+    tag = "conformance",
+    params(("model_id" = String, Path, description = "Managed model id to run the OpenAI/Anthropic parity suite against")),
+    responses(
+        (status = 200, description = "Pass/fail report for normalized OpenAI vs Anthropic parity cases", body = crate::conformance::parity::ParityReport),
+        (status = 400, description = "Invalid request"),
+        (status = 404, description = "Model not found"),
+    )
+)]
+#[instrument(skip(state, headers), fields(model = %model_id))]
+pub async fn run_parity_battery(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(model_id): Path<String>,
+) -> Result<Json<crate::conformance::parity::ParityReport>, RuntimeError> {
+    let endpoint = "/v1/conformance/parity";
+    if let Err(e) = reject_external_target(&headers, endpoint, "OpenAI/Anthropic parity") {
+        record_error(&state, "parity", Some(&model_id), None, &e);
+        return Err(e);
+    }
+    let _request_guard = match resolve_managed_model_guard(&state, &model_id, endpoint).await {
+        Ok(guard) => guard,
+        Err(e) => {
+            record_error(&state, "parity", Some(&model_id), None, &e);
+            return Err(e);
+        }
+    };
+    let report = crate::conformance::parity::run_parity_battery(&state, &model_id).await;
+    let passed = report.cases.iter().filter(|c| c.pass).count();
+    record_run(
+        &state,
+        "parity",
+        Some(&model_id),
+        None,
+        &format!("{passed}/{} pass", report.cases.len()),
+        Some(report.overall_pass),
+        &report,
+    );
+    Ok(Json(report))
+}
+
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CompareMode {
@@ -641,7 +768,7 @@ pub struct HistoryQuery {
     /// Max rows to return (default 50, capped at 500).
     #[serde(default)]
     pub limit: Option<u32>,
-    /// Filter by run kind: `battery` | `compare` | `inspect` | `resolve_template`.
+    /// Filter by run kind: `battery` | `messages` | `parity` | `compare` | `inspect` | `resolve_template`.
     #[serde(default)]
     pub kind: Option<String>,
     /// Filter by (primary) model id.

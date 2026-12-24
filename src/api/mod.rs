@@ -63,6 +63,8 @@ use crate::state::AppState;
         conformance::inspect,
         conformance::resolve_template,
         conformance::run_battery,
+        conformance::run_messages_battery,
+        conformance::run_parity_battery,
         conformance::compare,
         conformance::history_list,
         conformance::history_get,
@@ -135,6 +137,9 @@ use crate::state::AppState;
         crate::types::anthropic::Role,
         crate::types::anthropic::MessageContent,
         crate::types::anthropic::ContentBlock,
+        crate::types::anthropic::ThinkingConfig,
+        crate::types::anthropic::ToolResultContent,
+        crate::types::anthropic::ToolResultBlock,
         crate::types::anthropic::ToolDefinition,
         crate::types::anthropic::ToolChoice,
         crate::types::anthropic::ResponseBlock,
@@ -153,6 +158,14 @@ use crate::state::AppState;
         crate::conformance::battery::BatteryCase,
         crate::conformance::battery::CaseVerdict,
         crate::conformance::battery::BatteryReport,
+        crate::conformance::messages::MessagesCase,
+        crate::conformance::messages::MessagesCaseVerdict,
+        crate::conformance::messages::MessagesReport,
+        crate::conformance::parity::ParityCase,
+        crate::conformance::parity::NormalizedToolCall,
+        crate::conformance::parity::NormalizedOutcome,
+        crate::conformance::parity::ParityCaseResult,
+        crate::conformance::parity::ParityReport,
         crate::conformance::ConformanceRunSummary,
         crate::conformance::ConformanceRunDetail,
         conformance::HistoryClearResponse,
@@ -284,6 +297,14 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route(
             "/v1/conformance/battery/{model_id}",
             axum::routing::post(conformance::run_battery),
+        )
+        .route(
+            "/v1/conformance/messages/{model_id}",
+            axum::routing::post(conformance::run_messages_battery),
+        )
+        .route(
+            "/v1/conformance/parity/{model_id}",
+            axum::routing::post(conformance::run_parity_battery),
         )
         .route(
             "/v1/conformance/compare",

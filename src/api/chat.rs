@@ -33,7 +33,7 @@ impl Drop for StreamingGuard {
 /// and `verdict` is a known `Failed` outcome for this model. `None`
 /// (forward as-is) for chat-only requests, verified models, or models that
 /// have never been probed yet (`None` verdict — don't block on ignorance).
-fn check_tool_capability_gate(
+pub(crate) fn check_tool_capability_gate(
     request: &ChatCompletionRequest,
     verdict: Option<crate::backend::tool_probe::ToolCapability>,
 ) -> Option<RuntimeError> {
@@ -248,6 +248,7 @@ mod tool_gate_tests {
                 },
             }]),
             tool_choice: None,
+            parallel_tool_calls: None,
             seed: None,
             response_format: None,
             grammar: None,

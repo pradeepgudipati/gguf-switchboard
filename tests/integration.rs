@@ -117,6 +117,7 @@ fn test_chat_request_serialization() {
         user: None,
         tools: None,
         tool_choice: None,
+        parallel_tool_calls: None,
         seed: None,
         response_format: None,
         grammar: None,

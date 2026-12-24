@@ -449,40 +449,178 @@
     container.appendChild(table);
   }
 
+  function renderMessagesResult(container, report) {
+    container.innerHTML = '';
+    var summary = document.createElement('div');
+    summary.className = 'badge ' + (report.overall_pass ? 'badge-pass' : 'badge-fail');
+    summary.textContent = report.overall_pass ? 'All cases passed' : 'Some cases failed';
+    container.appendChild(summary);
+
+    var table = document.createElement('table');
+    table.className = 'battery-table';
+    table.innerHTML =
+      '<thead><tr><th>Case</th><th>Result</th><th>Detail</th></tr></thead>';
+    var tbody = document.createElement('tbody');
+    report.cases.forEach(function (c) {
+      var tr = document.createElement('tr');
+      var caseTd = document.createElement('td');
+      caseTd.textContent = c.case;
+      tr.appendChild(caseTd);
+
+      var resultTd = document.createElement('td');
+      var badge = document.createElement('span');
+      badge.className = 'badge ' + (c.pass ? 'badge-pass' : 'badge-fail');
+      badge.textContent = c.pass ? 'Pass' : 'Fail';
+      resultTd.appendChild(badge);
+      tr.appendChild(resultTd);
+
+      var detailTd = document.createElement('td');
+      if (c.reason) {
+        var reasonEl = document.createElement('div');
+        reasonEl.className = 'case-reason';
+        reasonEl.textContent = c.reason;
+        detailTd.appendChild(reasonEl);
+      }
+      if (c.detail) {
+        detailTd.appendChild(rawToggle('Detail', c.detail));
+      }
+      tr.appendChild(detailTd);
+      tbody.appendChild(tr);
+    });
+    table.appendChild(tbody);
+    container.appendChild(table);
+  }
+
+  function parityOutcomeColumn(label, outcome) {
+    var col = document.createElement('div');
+    col.className = 'compare-col';
+    var h = document.createElement('h4');
+    h.textContent = label;
+    col.appendChild(h);
+    col.appendChild(rawToggle('Normalized outcome', outcome));
+    return col;
+  }
+
+  function renderParityResult(container, report) {
+    container.innerHTML = '';
+    var summary = document.createElement('div');
+    summary.className = 'badge ' + (report.overall_pass ? 'badge-pass' : 'badge-fail');
+    summary.textContent = report.overall_pass ? 'All cases passed' : 'Some cases failed';
+    container.appendChild(summary);
+
+    var table = document.createElement('table');
+    table.className = 'battery-table';
+    table.innerHTML =
+      '<thead><tr><th>Case</th><th>Result</th><th>Detail</th></tr></thead>';
+    var tbody = document.createElement('tbody');
+    report.cases.forEach(function (c) {
+      var tr = document.createElement('tr');
+      var caseTd = document.createElement('td');
+      caseTd.textContent = c.case;
+      tr.appendChild(caseTd);
+
+      var resultTd = document.createElement('td');
+      var badge = document.createElement('span');
+      badge.className = 'badge ' + (c.pass ? 'badge-pass' : 'badge-fail');
+      badge.textContent = c.pass ? 'Pass' : 'Fail';
+      resultTd.appendChild(badge);
+      tr.appendChild(resultTd);
+
+      var detailTd = document.createElement('td');
+      if (c.reason) {
+        var reasonEl = document.createElement('div');
+        reasonEl.className = 'case-reason';
+        reasonEl.textContent = c.reason;
+        detailTd.appendChild(reasonEl);
+      }
+      if (!c.pass && c.openai && c.anthropic) {
+        var grid = document.createElement('div');
+        grid.className = 'compare-grid';
+        grid.appendChild(parityOutcomeColumn('OpenAI /v1/chat/completions', c.openai));
+        grid.appendChild(parityOutcomeColumn('Anthropic /v1/messages', c.anthropic));
+        detailTd.appendChild(grid);
+      } else {
+        if (c.openai) detailTd.appendChild(rawToggle('OpenAI outcome', c.openai));
+        if (c.anthropic) detailTd.appendChild(rawToggle('Anthropic outcome', c.anthropic));
+      }
+      tr.appendChild(detailTd);
+      tbody.appendChild(tr);
+    });
+    table.appendChild(tbody);
+    container.appendChild(table);
+  }
+
   function initBatteryTab() {
     var tgt = makeTargetWidget('battery', 'Target');
     $('battery-target').appendChild(tgt.el);
     var recent = mountRecentRuns($('battery-recent-body'), 'battery');
-    onTabActivated('battery', recent.refresh);
+    var recentKind = 'battery';
+    onTabActivated('battery', function () { recent.refresh(); });
+
+    function suiteKind(suite) {
+      if (suite === 'messages') return 'messages';
+      if (suite === 'parity') return 'parity';
+      return 'battery';
+    }
+
+    function resetRecent() {
+      var kind = suiteKind($('battery-suite').value);
+      if (kind !== recentKind) {
+        recentKind = kind;
+        recent = mountRecentRuns($('battery-recent-body'), kind);
+        recent.refresh();
+      }
+    }
+
+    function syncSuiteUi() {
+      var suite = $('battery-suite').value;
+      var managedOnly = suite !== 'tool_battery';
+      tgt.el.style.display = managedOnly ? 'none' : '';
+      $('battery-suite-note').style.display = managedOnly ? '' : 'none';
+      resetRecent();
+    }
+    $('battery-suite').addEventListener('change', function () {
+      $('battery-result').innerHTML = '';
+      setStatus($('battery-status'), '');
+      syncSuiteUi();
+    });
+    syncSuiteUi();
 
     $('battery-run').addEventListener('click', async function () {
       var statusEl = $('battery-status');
       var resultEl = $('battery-result');
-      var target, headers;
-      try {
-        target = tgt.getTarget();
-        headers = targetHeaders(target);
-      } catch (e) {
-        setStatus(statusEl, e.message, true);
-        return;
+      var suite = $('battery-suite').value;
+      var managedOnly = suite !== 'tool_battery';
+      var target = null;
+      var headers = {};
+      if (!managedOnly) {
+        try {
+          target = tgt.getTarget();
+          headers = targetHeaders(target);
+        } catch (e) {
+          setStatus(statusEl, e.message, true);
+          return;
+        }
       }
       var model = (target && target.model) || $('battery-model').value;
       if (!model) {
         setStatus(statusEl, target ? 'Enter the model name for the custom endpoint.' : 'Select a model first.', true);
         return;
       }
+      var path;
+      if (suite === 'messages') path = '/v1/conformance/messages/';
+      else if (suite === 'parity') path = '/v1/conformance/parity/';
+      else path = '/v1/conformance/battery/';
       var btn = $('battery-run');
       btn.disabled = true;
-      setStatus(statusEl, 'Running battery (may take a while)…');
+      setStatus(statusEl, 'Running ' + suite.replace('_', ' ') + ' (may take a while)…');
       resultEl.innerHTML = '';
       try {
-        var data = await postJson(
-          '/v1/conformance/battery/' + encodeURIComponent(model),
-          {},
-          headers
-        );
+        var data = await postJson(path + encodeURIComponent(model), {}, headers);
         setStatus(statusEl, 'Done.');
-        renderBatteryResult(resultEl, data);
+        if (suite === 'messages') renderMessagesResult(resultEl, data);
+        else if (suite === 'parity') renderParityResult(resultEl, data);
+        else renderBatteryResult(resultEl, data);
         recent.refresh();
       } catch (e) {
         setStatus(statusEl, e.message, true);

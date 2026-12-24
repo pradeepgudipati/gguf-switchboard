@@ -82,10 +82,20 @@
     <!-- Battery -->
     <section class="tab-panel" id="panel-battery">
       <p class="panel-help">
-        Quickly check whether a model handles the four most common tool-calling patterns. Instead of
-        crafting requests and reading raw JSON, run the battery and get a clear pass/fail table.
-        Covers: a single tool call, parallel calls, reasoning plus a call, and summarizing a tool
-        result. All four must pass.
+        Quickly check whether a model handles the four most common tool-calling patterns, the
+        Anthropic Messages API (tool calls, thinking blocks, streaming deltas), or OpenAI ↔
+        Anthropic parity. Pick a suite, run it, and get a clear pass/fail table.
+      </p>
+      <div class="field-row">
+        <label for="battery-suite">Suite</label>
+        <select id="battery-suite">
+          <option value="tool_battery">Tool-calling battery</option>
+          <option value="messages">Messages battery (Anthropic /v1/messages)</option>
+          <option value="parity">OpenAI ↔ Anthropic parity</option>
+        </select>
+      </div>
+      <p id="battery-suite-note" class="panel-help" style="display:none">
+        Managed models only — external OpenAI-compatible targets are not supported for this suite.
       </p>
       <div class="field-row">
         <label for="battery-model">Model</label>
@@ -167,6 +177,8 @@
         <select id="history-kind">
           <option value="">all</option>
           <option value="battery">battery</option>
+          <option value="messages">messages</option>
+          <option value="parity">parity</option>
           <option value="compare">compare</option>
           <option value="inspect">inspect</option>
           <option value="resolve_template">resolve_template</option>

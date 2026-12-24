@@ -157,6 +157,7 @@ pub(crate) fn to_chat_request(
         user: request.user.clone(),
         tools,
         tool_choice,
+        parallel_tool_calls: None,
         seed: None,
         response_format: request.response_format.clone(),
         grammar: request.grammar.clone(),

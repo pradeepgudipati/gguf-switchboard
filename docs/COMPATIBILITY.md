@@ -20,7 +20,7 @@ gguf-switchboard forwards requests to the selected llama.cpp or vLLM process. Co
 | `POST /v1/rerank` | Supported | Requires a `reranker` model and a backend exposing the compatible rerank route |
 | `POST /v1/responses` | Supported | Function tools, `tool_choice`, streaming events; mapped to/from Chat Completions |
 | `POST /v1/systemone` | Supported | Requires a `decision` model; scores typed `choice`/`score`/`noul` questions against a `state` in one forward pass (non-streaming) |
-| `POST /v1/messages` | Supported | Anthropic Messages API — streaming, tool calling, content blocks translated to/from OpenAI format |
+| `POST /v1/messages` | Supported | Anthropic Messages API — streaming, tool calling with streamed `input_json_delta`, thinking blocks, assistant `tool_use`/`tool_result` history, Anthropic error envelopes |
 | `POST /v1/audio/transcriptions` | Partial | Proxied when backend exposes endpoint |
 | `POST /v1/audio/speech` | Partial | Proxied when backend exposes endpoint |
 | `GET /health`, `GET /status` | Supported | Includes `llama_server_version`, `last_switch` timing, and `reduced` load flag |
@@ -37,7 +37,8 @@ gguf-switchboard forwards requests to the selected llama.cpp or vLLM process. Co
 | SSE streaming | Supported | Chat Completions emits `[DONE]`; Responses terminates after `response.completed`; Anthropic emits `message_stop` |
 | Chat Completions tool calling | Supported | Passed through when the model/backend supports it; load-time tool-call probe verifies capability |
 | Responses function tools | Supported | Function definitions and `tool_choice` translated to Chat Completions; function calls returned as top-level output items |
-| Anthropic Messages API tool calling | Supported | Tool definitions, tool calls, and content blocks translated bidirectionally to/from OpenAI format |
+| Anthropic Messages API tool calling | Supported | Tool definitions, tool calls, parallel tool use (`disable_parallel_tool_use`), and `tool_use`/`tool_result` history translated bidirectionally |
+| Anthropic Messages thinking blocks | Supported | `thinking` maps to `chat_template_kwargs.enable_thinking`; `reasoning_content` returned as `thinking` blocks / `thinking_delta` (signature empty unless backend supplies one; `budget_tokens` accepted, not enforced) |
 | Responses built-in/hosted tools | Not supported | Function tools only |
 | `response_format` / JSON mode | Forwarded | Passed unchanged to the backend; llama.cpp also accepts top-level `grammar` and `json_schema`, which are forwarded too |
 | Structured outputs | Not supported | — |

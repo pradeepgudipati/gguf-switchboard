@@ -1,20 +1,26 @@
+use std::convert::Infallible;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::{Response, StatusCode, header};
-use axum::response::{IntoResponse, Json};
-use futures::StreamExt;
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Json, Response};
+use futures::{Stream, StreamExt};
 use tracing::instrument;
 
 use crate::errors::RuntimeError;
 use crate::kind_guard::{CHAT_KINDS, require_kind};
 use crate::metrics::{ACTIVE_REQUESTS, InferenceTimer, REQUEST_TOTAL, STREAMING_REQUESTS};
 use crate::proxy::GuardedStream;
+use crate::sanitize::sanitize_chat_request;
 use crate::state::AppState;
 use crate::types::anthropic::{
-    MessagesRequest, MessagesResponse, StreamEvent, Usage, to_anthropic_response, to_openai_request,
+    MessagesRequest, MessagesResponse, StreamEvent, to_anthropic_response, to_openai_request,
 };
+use crate::types::anthropic_stream::AnthropicStreamEncoder;
+use crate::types::chat::ChatCompletionChunk;
 
 struct ActiveGuard;
 impl Drop for ActiveGuard {
@@ -54,7 +60,17 @@ impl Drop for StreamingGuard {
 pub async fn messages(
     State(state): State<Arc<AppState>>,
     Json(request): Json<MessagesRequest>,
-) -> Result<impl IntoResponse, RuntimeError> {
+) -> Response {
+    match handle_messages(state, request).await {
+        Ok(response) => response,
+        Err(err) => anthropic_error_response(err),
+    }
+}
+
+async fn handle_messages(
+    state: Arc<AppState>,
+    request: MessagesRequest,
+) -> Result<Response, RuntimeError> {
     REQUEST_TOTAL.inc();
     ACTIVE_REQUESTS.inc();
     // Created immediately so early returns (`?`) below cannot leak the gauge.
@@ -70,11 +86,19 @@ pub async fn messages(
         .ok_or_else(|| RuntimeError::ModelNotFound(model_id.clone()))?;
     require_kind(&model_id, &cfg, CHAT_KINDS, "/v1/messages")?;
 
+    // Convert Anthropic request → OpenAI request and apply the same
+    // sanitization + tool-capability gate as /v1/chat/completions.
+    let mut openai_req = sanitize_chat_request(to_openai_request(&request));
+    openai_req.stream = Some(stream);
+    if let Some(err) = crate::api::chat::check_tool_capability_gate(
+        &openai_req,
+        state.scheduler.tool_capability(&model_id).await,
+    ) {
+        return Err(err);
+    }
+
     let backend = state.scheduler.ensure_loaded(&model_id).await?;
     let mut request_guard = state.scheduler.track_request(&model_id);
-    // Convert Anthropic request → OpenAI request
-    let mut openai_req = to_openai_request(&request);
-    openai_req.stream = Some(stream);
     let loaded_cfg = state.scheduler.model_config(&model_id).unwrap_or(cfg);
     crate::kv_preflight::admit(
         &state.kv_preflight,
@@ -104,44 +128,18 @@ pub async fn messages(
             &model_id,
             "/v1/messages",
         );
-
-        let model_for_stream = model_id.clone();
-        let mapped = openai_stream.map(move |chunk| {
-            match chunk {
-                Ok(chunk) => {
-                    if let Some(ref usage) = chunk.usage {
-                        stream_usage.capture(usage);
-                    }
-                    // Convert OpenAI chunk to Anthropic SSE event
-                    let events = convert_chunk_to_anthropic_events(&model_for_stream, &chunk);
-                    let sse_output = events
-                        .into_iter()
-                        .map(|ev| {
-                            let json = serde_json::to_string(&ev).unwrap_or_default();
-                            format!("event: {event_type}\ndata: {json}\n\n", event_type = event_type_name(&ev))
-                        })
-                        .collect::<String>();
-                    Ok::<_, std::convert::Infallible>(sse_output)
-                }
-                Err(e) => {
-                    tracing::error!(
-                        model = %model_for_stream,
-                        endpoint = "/v1/messages",
-                        error = %e,
-                        "stream chunk failed"
-                    );
-                    let err_json = serde_json::json!({"type": "error", "error": {"type": "api_error", "message": e.to_string()}});
-                    Ok::<_, std::convert::Infallible>(format!("event: error\ndata: {err_json}\n\n"))
-                }
+        let openai_stream = openai_stream.map(move |chunk| {
+            if let Ok(chunk) = &chunk
+                && let Some(usage) = &chunk.usage
+            {
+                stream_usage.capture(usage);
             }
+            chunk
         });
-
-        let done =
-            futures::stream::once(async { Ok::<_, std::convert::Infallible>("".to_string()) });
-        let full_stream = mapped.chain(done);
+        let mapped = AnthropicSseStream::new(openai_stream, model_id.clone());
 
         let guarded = GuardedStream::new(
-            full_stream,
+            mapped,
             vec![
                 Box::new(request_guard),
                 Box::new(active_guard),
@@ -192,72 +190,149 @@ pub async fn messages(
     }
 }
 
-/// Convert an OpenAI streaming chunk to Anthropic SSE events.
-fn convert_chunk_to_anthropic_events(
-    model: &str,
-    chunk: &crate::types::chat::ChatCompletionChunk,
-) -> Vec<StreamEvent> {
-    let mut events = Vec::new();
-
-    // First chunk with role → message_start
-    for choice in &chunk.choices {
-        if choice.delta.role.is_some() {
-            events.push(StreamEvent::MessageStart {
-                message: crate::types::anthropic::MessagesResponse {
-                    id: chunk.id.clone(),
-                    response_type: "message".to_string(),
-                    role: crate::types::anthropic::Role::Assistant,
-                    content: Vec::new(),
-                    model: model.to_string(),
-                    stop_reason: None,
-                    stop_sequence: None,
-                    usage: Usage {
-                        input_tokens: 0,
-                        output_tokens: 0,
-                    },
-                },
-            });
-            events.push(StreamEvent::Ping {});
+/// Anthropic-shaped error envelope for `/v1/messages` failures.
+fn anthropic_error_response(err: RuntimeError) -> Response {
+    let (status, error_type) = anthropic_error_status_and_type(&err);
+    let message = err.to_string();
+    if status.is_server_error() {
+        tracing::error!(
+            status = status.as_u16(),
+            error_type,
+            error = %message,
+            "api request failed"
+        );
+    } else if status.is_client_error() {
+        tracing::warn!(
+            status = status.as_u16(),
+            error_type,
+            error = %message,
+            "api request rejected"
+        );
+    }
+    let body = serde_json::json!({
+        "type": "error",
+        "error": {
+            "type": error_type,
+            "message": message,
         }
+    });
+    (status, Json(body)).into_response()
+}
 
-        // Content text delta
-        if let Some(text) = &choice.delta.content
-            && !text.is_empty()
-        {
-            events.push(StreamEvent::ContentBlockDelta {
-                index: choice.index as usize,
-                delta: crate::types::anthropic::ContentDelta::TextDelta { text: text.clone() },
-            });
+fn anthropic_error_status_and_type(err: &RuntimeError) -> (StatusCode, &'static str) {
+    match err {
+        RuntimeError::ModelNotFound(_) => (StatusCode::NOT_FOUND, "not_found_error"),
+        RuntimeError::InvalidRequest(_) | RuntimeError::ContextLengthExceeded(_) => {
+            (StatusCode::BAD_REQUEST, "invalid_request_error")
         }
+        RuntimeError::BackendError(_) | RuntimeError::ProxyError(_) => {
+            (StatusCode::BAD_GATEWAY, "api_error")
+        }
+        RuntimeError::ModelBusy(_) => (StatusCode::CONFLICT, "overloaded_error"),
+        RuntimeError::ModelLoadingTimeout(_) => (StatusCode::GATEWAY_TIMEOUT, "overloaded_error"),
+        RuntimeError::ModelLoadingFailed(_)
+        | RuntimeError::_BackendNotHealthy(_)
+        | RuntimeError::_ServiceUnavailable(_) => {
+            (StatusCode::SERVICE_UNAVAILABLE, "overloaded_error")
+        }
+        RuntimeError::EmbeddingQueueTimeout { .. } | RuntimeError::_RateLimitExceeded => {
+            (StatusCode::TOO_MANY_REQUESTS, "rate_limit_error")
+        }
+        RuntimeError::_Unauthorized => (StatusCode::UNAUTHORIZED, "authentication_error"),
+        RuntimeError::ConfigError(_)
+        | RuntimeError::SerializationError(_)
+        | RuntimeError::InternalError(_) => (StatusCode::INTERNAL_SERVER_ERROR, "api_error"),
+    }
+}
 
-        // Stop reason → message_delta + message_stop
-        if let Some(finish_reason) = &choice.finish_reason {
-            let stop_reason = Some(match finish_reason.as_str() {
-                "stop" => "end_turn".to_string(),
-                "length" => "max_tokens".to_string(),
-                "tool_calls" => "tool_use".to_string(),
-                other => other.to_string(),
-            });
+/// SSE stream adapter: drives the encoder per backend chunk and emits the
+/// deferred terminal events when the backend stream ends cleanly.
+struct AnthropicSseStream {
+    inner: Pin<Box<dyn Stream<Item = Result<ChatCompletionChunk, RuntimeError>> + Send>>,
+    encoder: AnthropicStreamEncoder,
+    model: String,
+    done: bool,
+    errored: bool,
+}
 
-            events.push(StreamEvent::MessageDelta {
-                delta: crate::types::anthropic::MessageDeltaBody {
-                    stop_reason,
-                    stop_sequence: None,
-                },
-                usage: Usage {
-                    input_tokens: chunk.usage.as_ref().map(|u| u.prompt_tokens).unwrap_or(0),
-                    output_tokens: chunk
-                        .usage
-                        .as_ref()
-                        .map(|u| u.completion_tokens)
-                        .unwrap_or(0),
-                },
-            });
-            events.push(StreamEvent::MessageStop {});
+impl AnthropicSseStream {
+    fn new(
+        inner: impl Stream<Item = Result<ChatCompletionChunk, RuntimeError>> + Send + 'static,
+        model: String,
+    ) -> Self {
+        Self {
+            inner: Box::pin(inner),
+            encoder: AnthropicStreamEncoder::new(model.clone()),
+            model,
+            done: false,
+            errored: false,
         }
     }
+}
 
+impl Stream for AnthropicSseStream {
+    type Item = Result<String, Infallible>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        loop {
+            if self.done {
+                return Poll::Ready(None);
+            }
+            match self.inner.as_mut().poll_next(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Some(Ok(chunk))) => {
+                    let events = self.encoder.push_chunk(&chunk);
+                    if events.is_empty() {
+                        continue;
+                    }
+                    return Poll::Ready(Some(Ok(render_events(&events))));
+                }
+                Poll::Ready(Some(Err(e))) => {
+                    self.done = true;
+                    self.errored = true;
+                    tracing::error!(
+                        model = %self.model,
+                        endpoint = "/v1/messages",
+                        error = %e,
+                        "stream chunk failed"
+                    );
+                    return Poll::Ready(Some(Ok(render_error_frame(&e.to_string()))));
+                }
+                Poll::Ready(None) => {
+                    self.done = true;
+                    if self.errored {
+                        return Poll::Ready(None);
+                    }
+                    let events = self.encoder.finish();
+                    if events.is_empty() {
+                        return Poll::Ready(None);
+                    }
+                    return Poll::Ready(Some(Ok(render_events(&events))));
+                }
+            }
+        }
+    }
+}
+
+fn render_events(events: &[StreamEvent]) -> String {
     events
+        .iter()
+        .map(|ev| {
+            let json = serde_json::to_string(ev).unwrap_or_default();
+            format!(
+                "event: {event_type}\ndata: {json}\n\n",
+                event_type = event_type_name(ev)
+            )
+        })
+        .collect()
+}
+
+fn render_error_frame(message: &str) -> String {
+    let err_json = serde_json::json!({
+        "type": "error",
+        "error": {"type": "api_error", "message": message}
+    });
+    format!("event: error\ndata: {err_json}\n\n")
 }
 
 /// Get the SSE event type name for an Anthropic stream event.

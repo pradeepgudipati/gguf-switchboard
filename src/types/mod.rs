@@ -1,4 +1,5 @@
 pub mod anthropic;
+pub mod anthropic_stream;
 pub mod audio;
 pub mod chat;
 pub mod completions;
