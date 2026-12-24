@@ -12,6 +12,7 @@ Release notes for each version live in [`releases/`](releases/) and on [GitHub R
 - **Conformance history UI** — saved run details in History and Recent runs render with the live Battery/Compare/Inspect/Template UI, with a collapsed Raw JSON disclosure.
 - **Stream error cleanup** — removed unreachable stream error conversion from Chat Completions, Completions, Responses, and Anthropic Messages.
 - **Model search/docs** — GGUF search tables include `SUPPORTED`, `MODE`, and `CONTEXT`; vLLM search output and CLI quick-reference docs were refreshed.
+- **Dependencies** — refreshed `Cargo.lock` within existing semver constraints.
 
 ## [v0.3.0](https://github.com/pradeepgudipati/gguf-switchboard/releases/tag/v0.3.0) — 2026-12-15
 
