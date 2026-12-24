@@ -2,6 +2,17 @@
 
 Release notes for each version live in [`releases/`](releases/) and on [GitHub Releases](https://github.com/pradeepgudipati/gguf-switchboard/releases). Edit the matching `releases/vX.Y.Z.md` before tagging; CI publishes that file to the release page.
 
+## [v0.3.1](https://github.com/pradeepgudipati/gguf-switchboard/releases/tag/v0.3.1) — 2026-12-24
+
+- **Adaptive batch probing** — `models pull` (GGUF and vLLM), `models register`, and `models register-all` probe an increasing payload ladder across every endpoint shape for the model kind and persist the highest verified `batch_size`/`ubatch_size` (llama.cpp) or `max_num_batched_tokens` (vLLM); explicit pins are preserved and `--no-probe` skips the probe.
+- **`ggs models probe`** — `--all` or `<name|#>` re-measures installed models, prints a probe results table (endpoints, settings, payload size, registry update status), and unloads models whose launch args changed so the next request reloads them.
+- **Runtime batch adaptation** — failures caused by a too-small batch window estimate demand, raise and persist the limit, unload the stale process, and return `x-ggs-batch-adapted: <new-limit>`.
+- **Probe ladder reliability** — each rung is probed once, requests stay below the rung limit, and non-fatal failures continue the ladder while matching backend endpoint contracts.
+- **vLLM flashinfer CUDA provisioning** — `deploy.sh` and `scripts/setup-vllm.sh` detect a CUDA ≥ 12.9 toolkit, preferring the vLLM venv's bundled nvcc, write `CUDA_HOME` into the systemd unit, and fall back to installing `cuda-nvcc` via apt when needed.
+- **Conformance history UI** — saved run details in History and Recent runs render with the live Battery/Compare/Inspect/Template UI, with a collapsed Raw JSON disclosure.
+- **Stream error cleanup** — removed unreachable stream error conversion from Chat Completions, Completions, Responses, and Anthropic Messages.
+- **Model search/docs** — GGUF search tables include `SUPPORTED`, `MODE`, and `CONTEXT`; vLLM search output and CLI quick-reference docs were refreshed.
+
 ## [v0.3.0](https://github.com/pradeepgudipati/gguf-switchboard/releases/tag/v0.3.0) — 2026-12-15
 
 - **SystemOne endpoint conformance** — `tests/conformance_endpoints.rs` now pins `POST /v1/systemone`: passthrough of state/questions/images/extra fields, model-id rewrite, usage recording, decision-only kind guard, empty-question 400, unknown-model 404, and backend-failure 502.
