@@ -332,5 +332,6 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .layer(middleware::from_fn(no_cache_swagger_assets))
         .layer(cors)
         .layer(middleware::from_fn(crate::logging::request_logger))
+        .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
         .with_state(state)
 }
