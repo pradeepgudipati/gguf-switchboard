@@ -80,8 +80,14 @@ installed_vllm_version() {
 # into an actionable preflight message.
 warn_if_no_gpu() {
     if command -v nvidia-smi >/dev/null 2>&1; then
-        if ! nvidia-smi -L >/dev/null 2>&1; then
-            echo "WARNING: nvidia-smi exists but lists no GPUs; vLLM serve will likely fail device detection." >&2
+        local smi_output=""
+        if ! smi_output="$(nvidia-smi -L 2>&1)"; then
+            if is_nvml_driver_library_mismatch "$smi_output"; then
+                echo "WARNING: NVIDIA driver/library version mismatch detected; reboot before serving with vLLM." >&2
+                print_nvml_mismatch_help
+            else
+                echo "WARNING: nvidia-smi exists but lists no GPUs; vLLM serve will likely fail device detection." >&2
+            fi
         fi
     else
         echo "WARNING: nvidia-smi not found; vLLM requires a CUDA GPU + driver (NVML errors expected otherwise)." >&2

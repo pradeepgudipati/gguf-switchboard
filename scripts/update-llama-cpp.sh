@@ -221,7 +221,24 @@ if [[ "$LLAMA_CUDA" == "ON" ]]; then
   need readelf
   need ldd
   nvcc --version
-  nvidia-smi
+  nvidia_smi_output=""
+  if nvidia_smi_output="$(nvidia-smi 2>&1)"; then
+    nvidia_smi_ok=true
+  else
+    nvidia_smi_ok=false
+  fi
+  if is_nvml_driver_library_mismatch "$nvidia_smi_output"; then
+    printf '%s\n' "$nvidia_smi_output" >&2
+    echo "ERROR: NVIDIA driver/library version mismatch detected." >&2
+    print_nvml_mismatch_help
+    exit 3
+  fi
+  if [[ "$nvidia_smi_ok" != "true" ]]; then
+    printf '%s\n' "$nvidia_smi_output" >&2
+    echo "ERROR: nvidia-smi failed; cannot verify the CUDA/GPU toolchain." >&2
+    exit 1
+  fi
+  printf '%s\n' "$nvidia_smi_output"
 else
   echo "==> Checking CPU build toolchain"
   need cmake

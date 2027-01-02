@@ -222,6 +222,22 @@ grep -q -- '--reinstall-vllm' deploy.sh
 
 GGUF_SWITCHBOARD_DEPLOY_LIB=1 source ./deploy.sh
 
+# A driver/library mismatch from nvidia-smi fails fast with reboot guidance.
+nvidia-smi() {
+  echo "Failed to initialize NVML: Driver/library version mismatch" >&2
+  echo "NVML library version: 595.112"
+  return 1
+}
+if mismatch_check_output="$(check_nvidia_nvml_mismatch 2>&1)"; then
+  echo "expected check_nvidia_nvml_mismatch to fail" >&2
+  exit 1
+fi
+unset -f nvidia-smi
+grep -q 'NVIDIA driver/library version mismatch' <<<"$mismatch_check_output"
+grep -q 'Best next step' <<<"$mismatch_check_output"
+grep -q 'sudo reboot' <<<"$mismatch_check_output"
+grep -q 'nvidia-smi' <<<"$mismatch_check_output"
+
 # The pavan failure: the venv interpreter lived under /home/<deployer>
 # (0700-traversed), so ggs failed with "Permission denied" while the deploy
 # user's own probe passed. Deploy rebuilds once with managed CPython under

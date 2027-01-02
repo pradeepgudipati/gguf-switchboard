@@ -52,3 +52,28 @@ vllm_update_required() {
     local runtime_ready="${3:-false}"
     [[ "$runtime_ready" != "true" || -z "$installed_version" || "$installed_version" != "$latest_version" ]]
 }
+
+# True when `nvidia-smi` output reports the loaded NVIDIA kernel driver and
+# user-space NVML library disagree (typically driver packages updated without
+# rebooting the host).
+is_nvml_driver_library_mismatch() {
+    grep -qi 'Driver/library version mismatch' <<<"${1:-}"
+}
+
+# Actionable recovery steps for an NVML driver/library mismatch.
+print_nvml_mismatch_help() {
+    cat >&2 <<'EOF'
+  NVIDIA's user-space libraries do not match the currently loaded kernel driver.
+  This usually means the NVIDIA driver packages were updated without a reboot.
+  Best next step:
+    1. Reboot this host:  sudo reboot
+    2. Verify the GPU is visible after reboot:  nvidia-smi
+    3. Re-run ./deploy.sh
+  If nvidia-smi still fails after reboot, compare and reinstall matching drivers:
+    cat /proc/driver/nvidia/version
+    modinfo nvidia | grep -E '^(version|vermagic):'
+    dpkg -l | grep -E '^ii  nvidia-(driver|utils|firmware)'
+    sudo apt install --reinstall nvidia-driver-<version>   # or: sudo ubuntu-drivers autoinstall
+    sudo reboot
+EOF
+}

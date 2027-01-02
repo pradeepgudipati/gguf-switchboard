@@ -21,6 +21,11 @@
 #
 set -euo pipefail
 
+# Shared runtime-update helpers (NVML diagnostics, llama.cpp tag logic).
+_DEPLOY_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=scripts/runtime-update-lib.sh
+source "$_DEPLOY_SCRIPT_DIR/scripts/runtime-update-lib.sh"
+
 # Group-writable by default so files created during deploy stay rw for ggs.
 umask 0002
 
@@ -1139,13 +1144,37 @@ registry_vllm_ready() {
     registry_vllm_project_usable "$project" "$command"
 }
 
+# Fail fast when nvidia-smi reports a driver/library version mismatch. That
+# state cannot be fixed by rebuilding llama.cpp or vLLM (usually it needs a
+# reboot), so stop before stopping the service or changing runtimes.
+check_nvidia_nvml_mismatch() {
+    command -v nvidia-smi >/dev/null 2>&1 || return 0
+    local output=""
+    if output="$(nvidia-smi -L 2>&1)"; then
+        return 0
+    fi
+    if is_nvml_driver_library_mismatch "$output"; then
+        echo "ERROR: NVIDIA driver/library version mismatch detected:" >&2
+        printf '%s\n' "$output" | sed 's/^/    /' >&2
+        print_nvml_mismatch_help
+        return 1
+    fi
+    return 0
+}
+
 # Non-fatal GPU preflight: `vllm serve` needs a CUDA driver, while the
 # import probe above passes without one — so warn here instead of letting
 # the first serve crash with a bare `Failed to infer device type`.
 warn_if_no_gpu() {
     if command -v nvidia-smi >/dev/null 2>&1; then
-        if ! nvidia-smi -L >/dev/null 2>&1; then
-            echo "WARNING: nvidia-smi lists no GPUs; vLLM serve will likely fail device detection." >&2
+        local smi_output=""
+        if ! smi_output="$(nvidia-smi -L 2>&1)"; then
+            if is_nvml_driver_library_mismatch "$smi_output"; then
+                echo "WARNING: NVIDIA driver/library version mismatch detected; reboot before serving with vLLM." >&2
+                print_nvml_mismatch_help
+            else
+                echo "WARNING: nvidia-smi lists no GPUs; vLLM serve will likely fail device detection." >&2
+            fi
         fi
     else
         echo "WARNING: nvidia-smi not found; vLLM requires a CUDA GPU + driver." >&2
@@ -1168,7 +1197,17 @@ ensure_cuda_nvcc() {
         echo "==> Usable CUDA nvcc already present ($detected)."
         return 0
     fi
-    if ! command -v nvidia-smi >/dev/null 2>&1 || ! nvidia-smi -L >/dev/null 2>&1; then
+    if ! command -v nvidia-smi >/dev/null 2>&1; then
+        echo "==> No NVIDIA GPU detected; skipping CUDA nvcc setup (vLLM serve requires a CUDA GPU)."
+        return 0
+    fi
+    local smi_output=""
+    if ! smi_output="$(nvidia-smi -L 2>&1)"; then
+        if is_nvml_driver_library_mismatch "$smi_output"; then
+            echo "ERROR: NVIDIA driver/library version mismatch detected." >&2
+            print_nvml_mismatch_help
+            return 1
+        fi
         echo "==> No NVIDIA GPU detected; skipping CUDA nvcc setup (vLLM serve requires a CUDA GPU)."
         return 0
     fi
@@ -1669,6 +1708,11 @@ echo "==> State:   $STATE_DIR"
 echo "==> Models:  $MODELS_DIR"
 echo "==> Service user: $SERVICE_USER"
 
+if ! check_nvidia_nvml_mismatch; then
+    echo "Aborting deploy until the NVIDIA driver is fixed." >&2
+    exit 1
+fi
+
 git_pull_has_changes=false
 if [[ "$SKIP_PULL" != "true" ]]; then
     if [[ -d "$SOURCE_DIR/.git" ]]; then
@@ -1822,25 +1866,33 @@ if [[ "$SKIP_LLAMA_CPP" != "true" ]]; then
         else
             LLAMA_DEPLOY_STATUS="updated; $LLAMA_RELEASE_CHANNEL"
         fi
-    elif llama_server_ready; then
-        echo "WARNING: llama.cpp update failed (see above)." >&2
-        echo "    Existing runtime still works: ${LLAMA_SERVER} ($(installed_llama_release || echo unknown))." >&2
-        LLAMA_PROCEED=""
-        if [[ -t 0 ]]; then
-            read -r -p "Proceed without updating llama.cpp (keep existing runtime)? [y/N] " LLAMA_PROCEED || true
-        fi
-        if [[ "${LLAMA_PROCEED:-N}" =~ ^[Yy]$ ]]; then
-            echo "==> Keeping existing llama.cpp runtime."
-            LLAMA_DEPLOY_STATUS="failed; kept existing; $LLAMA_RELEASE_CHANNEL"
-        else
-            echo "Aborting deploy (re-run with --skip-llama-cpp to skip the update, or fix the failure above)." >&2
+    else
+        if grep -qi 'Driver/library version mismatch' "$LLAMA_DEPLOY_LOG" 2>/dev/null; then
+            echo "ERROR: NVIDIA driver/library version mismatch detected; aborting deploy." >&2
+            echo "       Best next step: reboot this host (sudo reboot), verify with nvidia-smi, then re-run ./deploy.sh." >&2
             rm -f "$LLAMA_DEPLOY_LOG"
             exit 1
         fi
-    else
-        echo "ERROR: llama.cpp update failed and no working $LLAMA_SERVER is installed; cannot proceed." >&2
-        rm -f "$LLAMA_DEPLOY_LOG"
-        exit 1
+        if llama_server_ready; then
+            echo "WARNING: llama.cpp update failed (see above)." >&2
+            echo "    Existing runtime still works: ${LLAMA_SERVER} ($(installed_llama_release || echo unknown))." >&2
+            LLAMA_PROCEED=""
+            if [[ -t 0 ]]; then
+                read -r -p "Proceed without updating llama.cpp (keep existing runtime)? [y/N] " LLAMA_PROCEED || true
+            fi
+            if [[ "${LLAMA_PROCEED:-N}" =~ ^[Yy]$ ]]; then
+                echo "==> Keeping existing llama.cpp runtime."
+                LLAMA_DEPLOY_STATUS="failed; kept existing; $LLAMA_RELEASE_CHANNEL"
+            else
+                echo "Aborting deploy (re-run with --skip-llama-cpp to skip the update, or fix the failure above)." >&2
+                rm -f "$LLAMA_DEPLOY_LOG"
+                exit 1
+            fi
+        else
+            echo "ERROR: llama.cpp update failed and no working $LLAMA_SERVER is installed; cannot proceed." >&2
+            rm -f "$LLAMA_DEPLOY_LOG"
+            exit 1
+        fi
     fi
     rm -f "$LLAMA_DEPLOY_LOG"
 else

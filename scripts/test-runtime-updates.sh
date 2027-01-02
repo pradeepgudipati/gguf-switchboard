@@ -46,6 +46,12 @@ llama_update_required "b1000" "b1001" true
 llama_update_required "b1001" "b1001" false
 llama_update_required "" "b1001" true
 
+nvml_mismatch_output="$(printf '%s\n' \
+    'Failed to initialize NVML: Driver/library version mismatch' \
+    'NVML library version: 595.112')"
+is_nvml_driver_library_mismatch "$nvml_mismatch_output"
+! is_nvml_driver_library_mismatch "GPU 0: Test GPU (UUID: GPU-test)"
+
 vllm_json='{
   "releases": {
     "0.27.4": [{"yanked": false}],
@@ -170,7 +176,7 @@ if PATH="$TMP/bin:$PATH" UV_BIN="$TMP/bin/uv" CUDA_VISIBLE_DEVICES="0" \
 fi
 rm -f "$TMP/project/uv.lock"
 
-mkdir -p "$TMP/llama-source/.git" "$TMP/llama-prefix/bin" \
+mkdir -p "$TMP/llama-source/.git/objects" "$TMP/llama-prefix/bin" \
     "$TMP/llama-prefix/share/gguf-switchboard"
 cat >"$TMP/bin/git" <<'EOF'
 #!/usr/bin/env sh
@@ -215,5 +221,44 @@ nightly_llama_output="$(
 )"
 grep -q 'already current (b1001, nightly channel); skipping rebuild' <<<"$nightly_llama_output"
 ! grep -q 'Configuring CUDA build' <<<"$nightly_llama_output"
+
+for tool in cmake nproc readelf ldd; do
+    cat >"$TMP/bin/$tool" <<'EOF'
+#!/usr/bin/env sh
+exit 0
+EOF
+    chmod +x "$TMP/bin/$tool"
+done
+cat >"$TMP/bin/nvcc" <<'EOF'
+#!/usr/bin/env sh
+if [ "${1:-}" = "--version" ]; then
+    echo "Cuda compilation tools, release 12.4, V12.4.131"
+fi
+exit 0
+EOF
+chmod +x "$TMP/bin/nvcc"
+cat >"$TMP/bin/nvidia-smi" <<'EOF'
+#!/usr/bin/env sh
+echo "Failed to initialize NVML: Driver/library version mismatch" >&2
+echo "NVML library version: 595.112"
+exit 1
+EOF
+chmod +x "$TMP/bin/nvidia-smi"
+if PATH="$TMP/bin:$PATH" \
+    LLAMA_DIR="$TMP/llama-source" \
+    PREFIX="$TMP/llama-prefix" \
+    LLAMA_CUDA=ON \
+    FORCE_REBUILD=1 \
+    SKIP_SERVICE=1 \
+    "$ROOT/scripts/update-llama-cpp.sh" >"$TMP/llama-mismatch.log" 2>&1; then
+    echo "expected update-llama-cpp.sh to fail on NVML mismatch" >&2
+    exit 1
+fi
+grep -q 'NVIDIA driver/library version mismatch detected' "$TMP/llama-mismatch.log"
+grep -q 'Failed to initialize NVML' "$TMP/llama-mismatch.log"
+grep -q 'Best next step' "$TMP/llama-mismatch.log"
+grep -q 'sudo reboot' "$TMP/llama-mismatch.log"
+grep -q 'nvidia-smi' "$TMP/llama-mismatch.log"
+! grep -q 'Configuring CUDA build' "$TMP/llama-mismatch.log"
 
 echo "runtime update decision validation passed"
