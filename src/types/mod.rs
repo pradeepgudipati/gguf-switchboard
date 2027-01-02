@@ -243,7 +243,7 @@ pub struct Usage {
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct FunctionCall {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
     #[serde(default)]
     pub arguments: String,
@@ -253,9 +253,9 @@ pub struct FunctionCall {
 pub struct ToolCall {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index: Option<usize>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub id: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub r#type: String,
     pub function: FunctionCall,
 }
@@ -283,6 +283,27 @@ mod tool_verified_tests {
         assert_eq!(follow_up.r#type, "");
         assert_eq!(follow_up.function.name, "");
         assert_eq!(follow_up.function.arguments, "hello");
+
+        let follow_up_serialized = serde_json::to_value(&follow_up).unwrap();
+        assert!(follow_up_serialized.get("id").is_none());
+        assert!(follow_up_serialized.get("type").is_none());
+        assert!(follow_up_serialized["function"].get("name").is_none());
+        assert_eq!(
+            follow_up_serialized["function"]["arguments"],
+            serde_json::json!("hello")
+        );
+
+        let initial_serialized = serde_json::to_value(&initial).unwrap();
+        assert_eq!(initial_serialized["id"], serde_json::json!("call_1"));
+        assert_eq!(initial_serialized["type"], serde_json::json!("function"));
+        assert_eq!(
+            initial_serialized["function"]["name"],
+            serde_json::json!("get_weather")
+        );
+        assert_eq!(
+            initial_serialized["function"]["arguments"],
+            serde_json::json!("")
+        );
     }
 
     #[test]
