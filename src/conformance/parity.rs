@@ -157,13 +157,12 @@ fn normalize_anthropic_response(json: &Value) -> Result<NormalizedOutcome, Strin
                     text.push_str(t);
                 }
             }
-            Some("thinking") => {
+            Some("thinking")
                 if block["thinking"]
                     .as_str()
-                    .is_some_and(|t| !t.trim().is_empty())
-                {
-                    thinking_present = true;
-                }
+                    .is_some_and(|t| !t.trim().is_empty()) =>
+            {
+                thinking_present = true;
             }
             Some("tool_use") => {
                 if let Some(name) = block["name"].as_str() {
